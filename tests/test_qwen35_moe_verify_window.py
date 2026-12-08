@@ -509,3 +509,16 @@ def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     ref = _serial(block, batched)
     assert engaged[count:] == [True]
     assert _same_bits(got, ref.reshape(got.shape))
+
+
+def test_verify_window_up_to_64_rows_is_bit_identical_and_rejects_overflow(engaged):
+    block = _block(bits=4, top_k=8)
+    for shape in ((24, 1, HIDDEN), (8, 4, HIDDEN), (64, 1, HIDDEN)):
+        rows = shape[0] * shape[1]
+        x = _inputs(rows, 2).reshape(shape)
+        _check(block, x, engaged)
+
+    overflow = _inputs(routed.WINDOW_MAX_ROWS + 1, 0).reshape(
+        routed.WINDOW_MAX_ROWS + 1, 1, HIDDEN
+    )
+    assert routed.routed_verify_window(block, overflow) is None

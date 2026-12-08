@@ -50,7 +50,7 @@ enter the combine. Prefill, multi-row calls and every other shape keep the
 original body. If the first launch fails, the patch disables itself and the
 block keeps its composed body.
 
-MTP verify windows (1..16 rows) run the same arithmetic for the whole window
+MTP verify windows and batched decode steps (1..64 rows) run the same arithmetic for the whole window
 in the same launches: the router gemv over all rows
 (``qwen35_moe_router.router_gemv``, or the block's quantized gate through
 ``row_exact_qmv``), then
@@ -117,9 +117,9 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows up to the hyper-connection and GDN verify
-# kernels' 16-row ceiling; the kernels index rows from the grid.
-WINDOW_MAX_ROWS = 16
+# Verify windows and batched one-token decode up to the 64-row GDN ceiling;
+# the kernels index rows from the grid.
+WINDOW_MAX_ROWS = 64
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
