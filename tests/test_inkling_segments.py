@@ -1,0 +1,415 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Inkling 2 NoPE KV segment storage, stitching, and endpoints."""
+
+from types import SimpleNamespace
+
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from mlx_lm.models.cache import ArraysCache, KVCache  # noqa: E402
+
+import omlx.server as server  # noqa: E402
+from omlx.api.decisions_models import (  # noqa: E402
+    ChoiceQuestion,
+    DecisionChoiceOption,
+    PredicateQuestion,
+)
+from omlx.cache.inkling_segments import (  # noqa: E402
+    InklingSegmentStore,
+    SegmentMissingError,
+    is_inkling_model,
+)
+from omlx.engine.base import BaseEngine  # noqa: E402
+from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
+
+
+class _TinyInklingTokenizer:
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        return [ord(c) % 127 + 1 for c in text]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+        del skip_special_tokens
+        return "".join(chr((i - 1) % 95 + 32) for i in ids)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        continue_final_message: bool = False,
+        reasoning_effort: str = "none",
+    ) -> str:
+        del tokenize, add_generation_prompt, reasoning_effort
+        parts = ["<sys>"]
+        for msg in messages:
+            parts.append(f"<{msg['role']}>{msg['content']}")
+            if not (continue_final_message and msg is messages[-1]):
+                parts.append("</msg>")
+        return "".join(parts)
+
+
+class _TinyInklingBody:
+    def __init__(self, window: int = 8):
+        self.window = window
+
+    def cache_layout(self) -> list[tuple[int | None, int]]:
+        return [(0, 1), (None, 2)]
+
+
+class _TinyInklingModel:
+    def __init__(self, vocab: int = 128, head_dim: int = 64, window: int = 8):
+        self.args = SimpleNamespace(text=SimpleNamespace(sliding_window_size=window))
+        self.model = _TinyInklingBody(window=window)
+        self.vocab = vocab
+        self.head_dim = head_dim
+        self.window = window
+        mx.random.seed(11)
+        self.embed = mx.random.normal((vocab, head_dim)).astype(mx.bfloat16) * 0.25
+        self.proj = mx.random.normal((head_dim, vocab)).astype(mx.bfloat16) * 0.25
+        mx.eval(self.embed, self.proj)
+
+    def make_cache(self) -> list:
+        return [
+            KVCache(),
+            ArraysCache(4),
+            inkling_cache.ArraysCache(window=self.window),
+        ]
+
+    def restore_cache(self, cache: list) -> list:
+        inkling_cache.ArraysCache.adopt(cache[2], self.window)
+        return cache
+
+    def __call__(self, inputs: mx.array, cache: list | None = None) -> mx.array:
+        x = self.embed[inputs]  # (B, L, D)
+        batch, length, dim = x.shape
+        k_in = x[:, None, :, :]
+        v_in = x[:, None, :, :]
+        if cache is not None:
+            k_all, v_all = cache[0].update_and_fetch(k_in, v_in)
+            cache[1].cache[0] = x[:, -1:, :]
+            prev_k = cache[2].cache[inkling_cache.KEYS]
+            if prev_k is None:
+                win_k = k_in[:, :, -self.window :, :]
+            else:
+                win_k = mx.concatenate([prev_k, k_in], axis=2)[:, :, -self.window :, :]
+            cache[2].cache[inkling_cache.KEYS] = win_k
+            cache[2].cache[inkling_cache.VALUES] = win_k
+            cache[2].cache[inkling_cache.PADDING] = mx.zeros((batch,), dtype=mx.int32)
+            # Global NoPE attention summary + local sliding mean
+            ctx_global = mx.mean(v_all, axis=2)  # (B, 1, D)
+            ctx_local = mx.mean(win_k, axis=2)  # (B, 1, D)
+            h = x + 0.5 * ctx_global + 0.5 * ctx_local
+        else:
+            h = x
+        return h @ self.proj
+
+
+def test_segment_build_idempotency_disk_roundtrip_and_tail_eviction(tmp_path):
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+    assert is_inkling_model(model)
+    assert not is_inkling_model(object())
+
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg_a, built_a = store.build_segment(
+        model, tok, "inkling-test", "a.rs", "fn alpha() -> i32 { 1 }", keep_tail=True
+    )
+    assert built_a is True
+    assert seg_a.tail is not None
+    assert seg_a.kv_bytes > 0
+
+    seg_a2, built_a2 = store.build_segment(
+        model, tok, "inkling-test", "a.rs", "fn alpha() -> i32 { 1 }", keep_tail=True
+    )
+    assert built_a2 is False
+    assert seg_a2.segment_id == seg_a.segment_id
+
+    # Reload from SSD into a fresh store: global KV survives, sliding tail is not on disk.
+    cold_store = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    reloaded = cold_store.get(seg_a.segment_id)
+    assert reloaded is not None
+    assert reloaded.tokens == seg_a.tokens
+    assert reloaded.tail is None
+
+    # Tight RAM cap drops optional tails before evicting compact global KV.
+    budget = seg_a.kv_bytes * 2 + seg_a.tail_ids.nbytes * 2 + 1024
+    tight = InklingSegmentStore(max_bytes=budget)
+    s1, _ = tight.build_segment(
+        model, tok, "inkling-test", "a.rs", "fn alpha() -> i32 { 1 }", keep_tail=True
+    )
+    s2, _ = tight.build_segment(
+        model, tok, "inkling-test", "b.rs", "fn beta() -> i32 { 2 }", keep_tail=True
+    )
+    assert tight.get(s1.segment_id) is not None
+    assert tight.get(s2.segment_id) is not None
+    assert tight.nbytes <= tight.max_bytes
+
+
+def test_segment_stitch_assembly_and_batched_decisions():
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024)
+
+    s1, _ = store.build_segment(
+        model, tok, "inkling-test", "a.rs", "pub fn alpha_one() { /* file a */ }", keep_tail=False
+    )
+    s2, _ = store.build_segment(
+        model, tok, "inkling-test", "b.rs", "pub fn beta_two() { /* file b */ }", keep_tail=False
+    )
+    s2_tail, _ = store.build_segment(
+        model, tok, "inkling-test", "c.rs", "pub fn gamma_three() { /* file c */ }", keep_tail=True
+    )
+
+    with pytest.raises(SegmentMissingError) as exc:
+        store.assemble_cache(model, tok, "inkling-test", [s1.segment_id, "deadbeef"])
+    assert exc.value.missing == ["deadbeef"]
+
+    cache_notail, reprefill, total_tok = store.assemble_cache(
+        model, tok, "inkling-test", [s1.segment_id, s2.segment_id]
+    )
+    assert len(reprefill) == model.window
+    assert cache_notail[0].offset == total_tok - model.window
+
+    # Single-file mount with keep_tail=True skips re-prefill; multi-file always re-prefills last <=window tokens in context.
+    cache_tail1, reprefill_tail1, total_tok_tail1 = store.assemble_cache(
+        model, tok, "inkling-test", [s2_tail.segment_id]
+    )
+    assert reprefill_tail1 == []
+    assert cache_tail1[0].offset == total_tok_tail1
+
+    cache_tail2, reprefill_tail2, total_tok_tail2 = store.assemble_cache(
+        model, tok, "inkling-test", [s1.segment_id, s2_tail.segment_id]
+    )
+    assert len(reprefill_tail2) == model.window
+    assert cache_tail2[0].offset == total_tok_tail2 - model.window
+
+    questions = [
+        PredicateQuestion(type="predicate", name="q1", instructions="Has alpha?"),
+        ChoiceQuestion(
+            type="choice",
+            name="q2",
+            instructions="Which file?",
+            choices=[
+                DecisionChoiceOption(value="a"),
+                DecisionChoiceOption(value="b"),
+            ],
+        ),
+    ]
+    res = store.decide_segments(
+        model,
+        tok,
+        "inkling-test",
+        [s1.segment_id, s2.segment_id],
+        questions,
+    )
+    assert len(res["answers"]) == 2
+    assert res["answers"][0]["type"] == "predicate"
+    assert res["answers"][1]["type"] == "choice"
+    assert res["cached_tokens"] > 0
+    assert res["cached_tokens"] < res["input_tokens"]
+
+    # Batched multi-question probabilities match single-question calls.
+    res_q1 = store.decide_segments(
+        model,
+        tok,
+        "inkling-test",
+        [s1.segment_id, s2.segment_id],
+        [questions[0]],
+    )
+    assert res["answers"][0]["probability"] == pytest.approx(
+        res_q1["answers"][0]["probability"], abs=1e-3
+    )
+
+
+def test_segments_and_systemone_http_endpoints(monkeypatch, tmp_path):
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+
+    class _FakeEngine(BaseEngine):
+        def __init__(self, m, t):
+            self.model = m
+            self._model = m
+            self._tokenizer = t
+
+        @property
+        def model_name(self) -> str:
+            return "inkling-test"
+
+        @property
+        def tokenizer(self):
+            return self._tokenizer
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        @property
+        def model_type(self) -> str:
+            return "inkling2_loop"
+
+        def get_stats(self):
+            return {}
+
+        def get_cache_stats(self):
+            return {}
+
+        def get_model_info(self):
+            return {}
+
+    engine = _FakeEngine(model, tok)
+
+    class _FakePool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(engine_type="llm")
+
+        async def get_engine(self, model_id, _lease=False):
+            del model_id, _lease
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+    monkeypatch.setattr(server._server_state, "engine_pool", _FakePool())
+    monkeypatch.setattr(
+        server._server_state,
+        "inkling_segment_store",
+        InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path),
+    )
+    monkeypatch.setattr(server._server_state, "api_key", None)
+
+    client = TestClient(server.app)
+
+    r1 = client.post(
+        "/v1/segments",
+        json={
+            "model": "inkling-test",
+            "path": "src/alpha.rs",
+            "content": "pub fn alpha() -> u32 { 42 }",
+        },
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["built"] is True
+    assert d1["tokens"] > 0 and d1["bytes"] > 0
+
+    r1_dup = client.post(
+        "/v1/segments",
+        json={
+            "model": "inkling-test",
+            "path": "src/alpha.rs",
+            "content": "pub fn alpha() -> u32 { 42 }",
+        },
+    )
+    assert r1_dup.status_code == 200
+    assert r1_dup.json()["built"] is False
+    assert r1_dup.json()["segment"] == d1["segment"]
+
+    r_sys = client.post(
+        "/v1/systemone",
+        json={
+            "model": "inkling-test",
+            "state": {"segments": [d1["segment"]], "text": "Focus on return types."},
+            "questions": {
+                "has_fn": {"type": "noul", "instructions": "Does it define alpha?"},
+                "kind": {
+                    "type": "choice",
+                    "instructions": "Language?",
+                    "criteria": {"rust": None, "python": None},
+                },
+            },
+        },
+    )
+    assert r_sys.status_code == 200
+    body = r_sys.json()
+    assert set(body["answers"]) == {"has_fn", "kind"}
+    assert body["answers"]["has_fn"]["type"] == "noul"
+    assert body["answers"]["kind"]["type"] == "choice"
+
+    r_miss = client.post(
+        "/v1/systemone",
+        json={
+            "model": "inkling-test",
+            "state": {"segments": ["nonexistent_segment_id"]},
+            "questions": {
+                "has_fn": {"type": "noul", "instructions": "Does it define alpha?"},
+            },
+        },
+    )
+    assert r_miss.status_code == 409
+    assert r_miss.json() == {"missing": ["nonexistent_segment_id"]}
+
+    r_chat = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "inkling-test",
+            "segments": [d1["segment"]],
+            "messages": [{"role": "user", "content": "What does alpha return?"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+        },
+    )
+    assert r_chat.status_code == 200
+    chat_body = r_chat.json()
+    assert chat_body["object"] == "chat.completion"
+    assert chat_body["usage"]["completion_tokens"] == 4
+    assert chat_body["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+
+    r_chat_stream = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "inkling-test",
+            "segments": [d1["segment"]],
+            "messages": [{"role": "user", "content": "What does alpha return?"}],
+            "max_tokens": 2,
+            "stream": True,
+        },
+    )
+    assert r_chat_stream.status_code == 200
+    assert "data: [DONE]" in r_chat_stream.text
+
+    r_chat_miss = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "inkling-test",
+            "segments": ["missing_chat_seg"],
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 2,
+        },
+    )
+    assert r_chat_miss.status_code == 409
+    assert r_chat_miss.json() == {"missing": ["missing_chat_seg"]}
+
+    # Non-Inkling model rejected with 400.
+    engine.model = object()
+    engine._model = engine.model
+    r_bad = client.post(
+        "/v1/segments",
+        json={"model": "not-inkling", "content": "hello world"},
+    )
+    assert r_bad.status_code == 400

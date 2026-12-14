@@ -190,7 +190,14 @@ from .api.decisions import (
     to_systemone,
 )
 from .api.decisions_models import DecisionRequest
-from .api.systemone_models import SystemOneRequest
+from .api.systemone_models import SegmentCreateRequest, SystemOneRequest
+from .cache.inkling_segments import (
+    DEFAULT_SEGMENT_FRAME,
+    InklingSegmentStore,
+    SegmentMissingError,
+    is_inkling_model,
+)
+from .engine_core import get_mlx_executor
 from .api.thinking import (
     ThinkingParser,
     extract_thinking,
@@ -337,6 +344,7 @@ class ServerState:
     process_memory_enforcer: Optional[object] = None  # ProcessMemoryEnforcer
     gpu_power_limiter: Optional[gpu_power.GpuPowerLimiter] = None
     responses_store: ResponseStore = field(default_factory=ResponseStore)
+    inkling_segment_store: Optional[InklingSegmentStore] = None
     oq_manager: Optional[object] = None  # OQManager
     hf_uploader: Optional[object] = None  # HFUploader
     # False while the startup pinned-model preload is still running.
@@ -355,6 +363,40 @@ _server_state: ServerState = ServerState()
 def get_server_state() -> ServerState:
     """Get the global server state."""
     return _server_state
+
+
+def get_inkling_segment_store() -> InklingSegmentStore:
+    if _server_state.inkling_segment_store is None:
+        pool = _server_state.engine_pool
+        cfg = None if pool is None else getattr(pool, "_scheduler_config", None)
+        disk_dir = None
+        max_bytes = None
+        if cfg is not None:
+            ssd_dir = getattr(cfg, "paged_ssd_cache_dir", None)
+            if ssd_dir and not getattr(cfg, "hot_cache_only", False):
+                disk_dir = Path(ssd_dir) / "inkling_segments"
+            hot = int(getattr(cfg, "hot_cache_max_size", 0) or 0)
+            if hot > 0:
+                max_bytes = hot
+        _server_state.inkling_segment_store = InklingSegmentStore(
+            max_bytes=max_bytes, disk_dir=disk_dir
+        )
+    return _server_state.inkling_segment_store
+
+
+def _is_segment_state(state: object) -> bool:
+    return isinstance(state, dict) and isinstance(state.get("segments"), list)
+
+
+def _require_inkling_model(engine: object, detail: str):
+    model = (
+        getattr(engine, "model", None)
+        or getattr(engine, "_model", None)
+        or getattr(engine, "_vlm_model", None)
+    )
+    if model is None or not is_inkling_model(model):
+        raise HTTPException(status_code=400, detail=detail)
+    return model
 
 
 def get_engine_pool() -> EnginePool:
@@ -4562,17 +4604,26 @@ async def create_systemone(
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            # System One has no refusal answer.
-            readouts = await _chat_model_decisions(
-                decision_request, lease, require_answer=False
-            )
-
-            async def _decide():
-                answers, *usage = await readouts()
+            if _is_segment_state(request.state):
                 try:
-                    return systemone_answers(request, answers), *usage
-                except DecisionsRequestError as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
+                    _decide = await _inkling_segment_decisions(
+                        request, decision_request, lease
+                    )
+                except SegmentMissingError as e:
+                    await lease.release()
+                    return JSONResponse(status_code=409, content={"missing": e.missing})
+            else:
+                # System One has no refusal answer.
+                readouts = await _chat_model_decisions(
+                    decision_request, lease, require_answer=False
+                )
+
+                async def _decide():
+                    answers, *usage = await readouts()
+                    try:
+                        return systemone_answers(request, answers), *usage
+                    except DecisionsRequestError as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
             http_request, _systemone_body(request, _decide(), lease), lease=lease
@@ -4607,6 +4658,195 @@ async def _systemone_body(
         },
         ensure_ascii=False,
     )
+
+
+@app.post("/v1/segments")
+async def create_segment(
+    request: SegmentCreateRequest,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Build or reuse a content-addressed NoPE KV segment for an Inkling 2 model."""
+    lease = _LLMEngineLease()
+    try:
+        engine = await get_engine_for_model(request.model, lease=lease)
+        model = _require_inkling_model(
+            engine, "KV segments require an Inkling 2 model."
+        )
+        model_key = _serving_model_id(lease, request.model)
+        store = get_inkling_segment_store()
+        loop = asyncio.get_running_loop()
+        try:
+            seg, built = await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: store.build_segment(
+                    model,
+                    engine.tokenizer,
+                    model_key,
+                    request.path,
+                    request.content,
+                    frame=request.frame,
+                    keep_tail=request.keep_tail,
+                ),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {
+            "segment": seg.segment_id,
+            "tokens": seg.tokens,
+            "bytes": seg.kv_bytes,
+            "built": built,
+        }
+    finally:
+        await lease.release()
+
+
+async def _inkling_segment_decisions(
+    request: SystemOneRequest,
+    decision_request: DecisionRequest,
+    lease: _LLMEngineLease,
+):
+    engine = await get_engine_for_model(request.model, lease=lease)
+    model = _require_inkling_model(
+        engine, "Mounted segments require an Inkling 2 model."
+    )
+    model_key = _serving_model_id(lease, request.model)
+    segment_ids = [str(s) for s in request.state["segments"]]
+    if not segment_ids:
+        raise HTTPException(status_code=400, detail="segments must not be empty")
+    trailing_text = str(request.state.get("text") or "")
+    frame = str(request.state.get("frame") or DEFAULT_SEGMENT_FRAME)
+    store = get_inkling_segment_store()
+    missing = store.missing_segments(model_key, segment_ids, frame)
+    if missing:
+        raise SegmentMissingError(missing)
+
+    async def _decide():
+        start_time = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: store.decide_segments(
+                    model,
+                    engine.tokenizer,
+                    model_key,
+                    segment_ids,
+                    decision_request.questions,
+                    trailing_text=trailing_text,
+                    frame=frame,
+                ),
+            )
+        except SegmentMissingError as e:
+            raise HTTPException(
+                status_code=409, detail={"missing": e.missing}
+            ) from e
+        except (DecisionsRequestError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return (
+            systemone_answers(request, result["answers"]),
+            result["input_tokens"],
+            result["cached_tokens"],
+            time.perf_counter() - start_time,
+        )
+
+    return _decide
+
+
+async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest):
+    if not request.segments:
+        raise HTTPException(status_code=400, detail="segments must not be empty")
+    lease = _LLMEngineLease()
+    try:
+        engine = await get_engine_for_model(request.model, lease=lease)
+        model = _require_inkling_model(
+            engine, "Mounted segments require an Inkling 2 model."
+        )
+        model_key = _serving_model_id(lease, request.model)
+        store = get_inkling_segment_store()
+        segment_ids = [str(s) for s in request.segments]
+        missing = store.missing_segments(model_key, segment_ids, request.segment_frame)
+        if missing:
+            return JSONResponse(status_code=409, content={"missing": missing})
+        messages = [
+            {"role": m.role, "content": m.content if m.content is not None else ""}
+            for m in request.messages
+        ]
+        start_time = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: store.generate_segments(
+                    model,
+                    engine.tokenizer,
+                    model_key,
+                    segment_ids,
+                    messages,
+                    frame=request.segment_frame,
+                    max_tokens=request.max_tokens or 512,
+                    temperature=0.0 if request.temperature is None else float(request.temperature),
+                    top_p=1.0 if request.top_p is None else float(request.top_p),
+                    stop=request.stop,
+                ),
+            )
+        except SegmentMissingError as e:
+            return JSONResponse(status_code=409, content={"missing": e.missing})
+        elapsed = time.perf_counter() - start_time
+        get_server_metrics().record_request_complete(
+            prompt_tokens=result["prompt_tokens"],
+            completion_tokens=result["completion_tokens"],
+            cached_tokens=result["cached_tokens"],
+            prefill_duration=elapsed,
+            model_id=model_key,
+            request_duration=elapsed,
+        )
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        usage_obj = {
+            "prompt_tokens": result["prompt_tokens"],
+            "completion_tokens": result["completion_tokens"],
+            "total_tokens": result["prompt_tokens"] + result["completion_tokens"],
+            "prompt_tokens_details": {"cached_tokens": result["cached_tokens"]},
+        }
+        if request.stream:
+            async def _sse():
+                chunk1 = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": result["text"]}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n"
+                chunk2 = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": request.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": result["finish_reason"]}],
+                    "usage": usage_obj,
+                }
+                yield f"data: {json.dumps(chunk2, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(_sse(), media_type="text/event-stream")
+        return JSONResponse(
+            content={
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": request.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": result["text"]},
+                        "finish_reason": result["finish_reason"],
+                    }
+                ],
+                "usage": usage_obj,
+            }
+        )
+    finally:
+        await lease.release()
 
 
 def _is_decision_model(model: str) -> bool:
@@ -5254,6 +5494,8 @@ async def create_chat_completion(
 
     if is_markitdown_model(request.model):
         return await _create_markitdown_chat_completion(request, http_request)
+    if request.segments is not None:
+        return await _create_inkling_segment_chat_completion(request)
 
     request = await _preprocess_markitdown_files_for_llm(request)
 
