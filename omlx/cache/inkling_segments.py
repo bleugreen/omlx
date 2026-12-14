@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from ..api.decisions import (
@@ -85,6 +86,46 @@ def _sliding_window_size(inner: Any) -> int:
 
 def _global_kv_indices(inner: Any) -> list[int]:
     return [kv_idx for kv_idx, _ in inner.model.cache_layout() if kv_idx is not None]
+
+
+def _stitch_separator_ids(tokenizer: Any, index: int, seg: InklingSegment) -> list[int]:
+    label = seg.path or seg.segment_id[:12]
+    return list(
+        tokenizer.encode(
+            f"\n// [END FILE {index + 1}: {label}]\n", add_special_tokens=False
+        )
+    )
+
+
+def _append_global_kv(
+    inner: Any,
+    cache: list,
+    global_indices: list[int],
+    seg: InklingSegment,
+    trim: int,
+) -> int:
+    mount_len = seg.tokens - trim
+    if mount_len <= 0:
+        return 0
+    to_eval: list[mx.array] = []
+    for kv_idx in global_indices:
+        qk, qv = seg.global_kv[kv_idx]
+        k_part = mx.dequantize(*qk, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS)
+        v_part = mx.dequantize(*qv, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS)
+        if trim > 0:
+            k_part = k_part[..., :-trim, :]
+            v_part = v_part[..., :-trim, :]
+        c = cache[kv_idx]
+        if c.keys is None or c.offset == 0:
+            k, v = k_part, v_part
+        else:
+            k = mx.concatenate([c.keys[..., : c.offset, :], k_part], axis=-2)
+            v = mx.concatenate([c.values[..., : c.offset, :], v_part], axis=-2)
+        c.keys, c.values, c.offset = k, v, c.offset + mount_len
+        to_eval.extend((k, v))
+    mx.eval(to_eval)
+    inner.restore_cache(cache)
+    return mount_len
 
 
 def _frame_text(path: str, content: str) -> str:
@@ -260,8 +301,22 @@ def _prefill_tokens(inner: Any, token_ids: list[int], cache: list) -> mx.array:
     return logits[:, -1, :]
 
 
-def _prefill_batched_tails(
-    inner: Any, tails: list[list[int]], cache: list
+def _lm_head_rows(head: Any, ids: mx.array) -> mx.array:
+    if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
+        biases = head.get("biases")
+        return mx.dequantize(
+            head.weight[ids],
+            head.scales[ids],
+            None if biases is None else biases[ids],
+            group_size=head.group_size,
+            bits=head.bits,
+            mode=getattr(head, "mode", "affine"),
+        )
+    return head.weight[ids]
+
+
+def _prefill_batched_option_logits(
+    inner: Any, tails: list[list[int]], cache: list, option_ids: mx.array
 ) -> mx.array:
     batch_size = len(tails)
     lengths = [len(t) for t in tails]
@@ -270,20 +325,43 @@ def _prefill_batched_tails(
     for row, tail in enumerate(tails):
         padded[row, : len(tail)] = tail
     tokens = mx.array(padded)
+    use_hidden = (
+        hasattr(inner, "lm_head")
+        and callable(getattr(inner, "model", None))
+        and not getattr(inner.model, "_reference_visits", None)
+    )
     final_rows: list[mx.array | None] = [None] * batch_size
     start = 0
     while start < total:
         end = min(total, start + _PREFILL_STEP)
-        logits = inner(tokens[:, start:end], cache=cache)
+        chunk = tokens[:, start:end]
+        out = (
+            inner.model(chunk, cache, None, capture={})
+            if use_hidden
+            else inner(chunk, cache=cache)
+        )
         to_eval: list[Any] = [[c.state for c in cache]]
         for row, length in enumerate(lengths):
             target = length - 1
             if start <= target < end:
-                final_rows[row] = logits[row, target - start]
+                final_rows[row] = out[row, target - start]
                 to_eval.append(final_rows[row])
         mx.eval(*to_eval)
         start = end
-    return mx.stack(final_rows, axis=0)
+    stacked = mx.stack(final_rows, axis=0)
+    if not use_hidden:
+        return stacked[:, option_ids].astype(mx.float32)
+    # Invariant: accumulate option logits and softcap in fp32 so bf16 ULP steps
+    # (0.125 in [16, 32)) do not quantize decision probabilities into ties.
+    rows = _lm_head_rows(inner.lm_head, option_ids).astype(mx.float32)
+    logits = stacked.astype(mx.float32) @ rows.T
+    bias = getattr(inner.lm_head, "bias", None)
+    if bias is not None:
+        logits = logits + bias[option_ids].astype(mx.float32)
+    softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
+    if softcap > 0.0:
+        logits = softcap * mx.tanh(logits / softcap)
+    return logits
 
 
 def _snapshot_tail(cache: list, global_indices: set[int]) -> tuple[dict, int]:
@@ -591,8 +669,9 @@ class InklingSegmentStore:
         segment_ids: list[str],
         *,
         frame: str = DEFAULT_SEGMENT_FRAME,
-    ) -> tuple[list, list[int], int]:
-        """Stitch segments into one Inkling 2 cache and return ``(cache, reprefill_ids, total_tokens)``."""
+        trailing_tokens: int = 0,
+    ) -> tuple[list, list[int], int, int]:
+        """Stitch segments into an Inkling 2 cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
         if not segment_ids:
             raise ValueError("segments must be a non-empty list")
         segments: list[InklingSegment] = []
@@ -610,62 +689,77 @@ class InklingSegmentStore:
         sink_len, sink_cache = self._get_or_build_sink(inner, tokenizer, model_key, frame)
         global_indices = _global_kv_indices(inner)
         global_set = set(global_indices)
-        last_seg = segments[-1]
-        # Invariant: single-file mounts reuse the exact sliding tail; multi-file
-        # mounts re-prefill the last <=window tokens over all mounted global KV.
-        use_tail = last_seg.tail is not None and len(segments) == 1
         window = _sliding_window_size(inner)
-        trim = 0 if use_tail else min(window, last_seg.tokens, len(last_seg.tail_ids))
-        reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
+        last_seg = segments[-1]
+        multi = len(segments) > 1
 
-        cache = inner.make_cache()
-        mounted_tokens = sink_len + sum(s.tokens for s in segments) - trim
-        to_eval: list[mx.array] = []
-        for kv_idx in global_indices:
-            ks = [sink_cache[kv_idx].keys[..., :sink_len, :]]
-            vs = [sink_cache[kv_idx].values[..., :sink_len, :]]
-            for seg_pos, seg in enumerate(segments):
-                qk, qv = seg.global_kv[kv_idx]
-                k_part = mx.dequantize(
-                    *qk, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS
-                )
-                v_part = mx.dequantize(
-                    *qv, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS
-                )
-                if seg_pos == len(segments) - 1 and trim > 0:
-                    if trim >= seg.tokens:
+        if not multi:
+            use_tail = last_seg.tail is not None
+            needed = max(
+                0,
+                min(window, last_seg.tokens, len(last_seg.tail_ids))
+                - max(0, trailing_tokens),
+            )
+            trim = 0 if use_tail else needed
+            reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
+            cache = inner.make_cache()
+            for kv_idx in global_indices:
+                cache[kv_idx].keys = sink_cache[kv_idx].keys[..., :sink_len, :]
+                cache[kv_idx].values = sink_cache[kv_idx].values[..., :sink_len, :]
+                cache[kv_idx].offset = sink_len
+            mounted = sink_len + _append_global_kv(
+                inner, cache, global_indices, last_seg, trim
+            )
+            if use_tail and last_seg.tail is not None:
+                for idx, entry in enumerate(cache):
+                    if idx in global_set:
                         continue
-                    k_part = k_part[..., :-trim, :]
-                    v_part = v_part[..., :-trim, :]
-                ks.append(k_part)
-                vs.append(v_part)
-            k = ks[0] if len(ks) == 1 else mx.concatenate(ks, axis=-2)
-            v = vs[0] if len(vs) == 1 else mx.concatenate(vs, axis=-2)
-            cache[kv_idx].keys = k
-            cache[kv_idx].values = v
-            cache[kv_idx].offset = mounted_tokens
-            to_eval.extend((k, v))
+                    kind, meta, snap = last_seg.tail[idx]
+                    if kind == "sliding":
+                        c = inkling_cache.ArraysCache(len(snap), window=meta)
+                        c.cache = list(snap)
+                        cache[idx] = c
+                    else:
+                        entry.cache = list(snap)
+                inner.restore_cache(cache)
+            elif mounted == sink_len:
+                sink_cloned = clone_inkling_cache(sink_cache)
+                for idx in range(len(cache)):
+                    if idx not in global_set:
+                        cache[idx] = sink_cloned[idx]
+                inner.restore_cache(cache)
+            total_tokens = sink_len + last_seg.tokens
+            return cache, reprefill_ids, total_tokens, mounted
 
-        if use_tail and last_seg.tail is not None:
-            for idx, entry in enumerate(cache):
-                if idx in global_set:
-                    continue
-                kind, meta, snap = last_seg.tail[idx]
-                if kind == "sliding":
-                    c = inkling_cache.ArraysCache(len(snap), window=meta)
-                    c.cache = list(snap)
-                    cache[idx] = c
-                else:
-                    entry.cache = list(snap)
-        elif mounted_tokens == sink_len:
-            sink_cloned = clone_inkling_cache(sink_cache)
-            for idx in range(len(cache)):
-                if idx not in global_set:
-                    cache[idx] = sink_cloned[idx]
-
-        mx.eval(to_eval)
-        inner.restore_cache(cache)
-        return cache, reprefill_ids, sink_len + sum(s.tokens for s in segments)
+        # Invariant: multi-file mounts prefill short BF16 KVLink separators
+        # between frozen 4-bit segments so boundary tokens attend causally
+        # across preceding files and preserve file attribution.
+        cache = clone_inkling_cache(sink_cache)
+        reused_tokens = sink_len
+        total_tokens = sink_len
+        for idx, seg in enumerate(segments):
+            is_last = idx == len(segments) - 1
+            sep_ids = _stitch_separator_ids(tokenizer, idx, seg)
+            if is_last:
+                needed = max(
+                    0,
+                    min(window, seg.tokens, len(seg.tail_ids))
+                    - max(0, trailing_tokens + len(sep_ids)),
+                )
+                mounted_seg = _append_global_kv(
+                    inner, cache, global_indices, seg, needed
+                )
+                reused_tokens += mounted_seg
+                reprefill_ids = (
+                    [] if needed == 0 else seg.tail_ids[-needed:].tolist()
+                ) + sep_ids
+                total_tokens += mounted_seg + len(reprefill_ids)
+                return cache, reprefill_ids, total_tokens, reused_tokens
+            mounted_seg = _append_global_kv(inner, cache, global_indices, seg, 0)
+            reused_tokens += mounted_seg
+            _prefill_tokens(inner, sep_ids, cache)
+            total_tokens += mounted_seg + len(sep_ids)
+        raise RuntimeError("unreachable")
 
     def decide_segments(
         self,
@@ -680,20 +774,25 @@ class InklingSegmentStore:
     ) -> dict[str, Any]:
         """Score typed decision questions over stitched segments in batched tail passes."""
         inner = _unwrap_inkling(model)
-        base_cache, reprefill_ids, prefix_tokens = self.assemble_cache(
-            inner, tokenizer, model_key, segment_ids, frame=frame
+        trailing_ids = (
+            list(tokenizer.encode(f"\n{trailing_text}\n", add_special_tokens=False))
+            if trailing_text
+            else []
         )
-        extra_ids = list(reprefill_ids)
-        if trailing_text:
-            extra_ids.extend(
-                tokenizer.encode(f"\n{trailing_text}\n", add_special_tokens=False)
-            )
+        base_cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
+            inner,
+            tokenizer,
+            model_key,
+            segment_ids,
+            frame=frame,
+            trailing_tokens=len(trailing_ids),
+        )
+        extra_ids = reprefill_ids + trailing_ids
         if extra_ids:
             _prefill_tokens(inner, extra_ids, base_cache)
 
         letter_ids = letter_token_ids(tokenizer)
-        reused_prefix = prefix_tokens - len(reprefill_ids)
-        full_prefix = prefix_tokens + (len(extra_ids) - len(reprefill_ids))
+        full_prefix = prefix_tokens + len(trailing_ids)
 
         plan_items = []
         first_tails: list[list[int]] = []
@@ -766,22 +865,29 @@ class InklingSegmentStore:
             _MAX_TAIL_BATCH,
             max(1, _TAIL_BATCH_MEMORY_LIMIT // max(1, _cache_nbytes(base_cache))),
         )
+        max_count = max(counts)
+        flat_list = [t for ids in letter_ids[:max_count] for t in ids]
+        option_ids = mx.array(flat_list)
+        col_slices: list[tuple[list[int], int]] = []
+        pos = 0
+        for ids in letter_ids[:max_count]:
+            col_slices.append((list(range(pos, pos + len(ids))), len(ids)))
+            pos += len(ids)
         results: list[list[float] | None] = [None] * len(tails)
         for start in range(0, len(order), max_batch):
             indices = order[start : start + max_batch]
             batch_tails = [tails[i] for i in indices]
             work_cache = clone_inkling_cache(base_cache, batch_size=len(batch_tails))
-            logits = _prefill_batched_tails(inner, batch_tails, work_cache).astype(
-                mx.float32
+            option_logits = _prefill_batched_option_logits(
+                inner, batch_tails, work_cache, option_ids
             )
-            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            table = np.asarray(option_logits.tolist(), dtype=np.float64)
             for row, idx in enumerate(indices):
                 count = counts[idx]
-                owners = [o for o, ids in enumerate(letter_ids[:count]) for _ in ids]
-                flat_ids = mx.array([t for ids in letter_ids[:count] for t in ids])
                 merged = np.full(count, -np.inf, dtype=np.float64)
-                for owner, val in zip(owners, logprobs[row, flat_ids].tolist(), strict=True):
-                    merged[owner] = np.logaddexp(merged[owner], val)
+                for owner in range(count):
+                    for col in col_slices[owner][0]:
+                        merged[owner] = np.logaddexp(merged[owner], table[row, col])
                 if not np.isfinite(merged).any():
                     results[idx] = None
                     continue
@@ -805,10 +911,15 @@ class InklingSegmentStore:
     ) -> dict[str, Any]:
         """Generate a chat completion over stitched Inkling 2 segments."""
         inner = _unwrap_inkling(model)
-        cache, reprefill_ids, prefix_tokens = self.assemble_cache(
-            inner, tokenizer, model_key, segment_ids, frame=frame
-        )
         tail_ids = _chat_tail_ids(tokenizer, messages)
+        cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
+            inner,
+            tokenizer,
+            model_key,
+            segment_ids,
+            frame=frame,
+            trailing_tokens=len(tail_ids),
+        )
         logits = _prefill_tokens(inner, reprefill_ids + tail_ids, cache)
 
         stops = _stop_token_ids(tokenizer)
@@ -840,7 +951,7 @@ class InklingSegmentStore:
             "text": text,
             "prompt_tokens": prefix_tokens + len(tail_ids),
             "completion_tokens": len(generated),
-            "cached_tokens": prefix_tokens - len(reprefill_ids),
+            "cached_tokens": reused_prefix,
             "finish_reason": finish_reason,
         }
 

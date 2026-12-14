@@ -8,6 +8,7 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 
 from fastapi.testclient import TestClient  # noqa: E402
+import mlx.nn as nn  # noqa: E402
 from mlx_lm.models.cache import ArraysCache, KVCache  # noqa: E402
 
 import omlx.server as server  # noqa: E402
@@ -19,6 +20,7 @@ from omlx.api.decisions_models import (  # noqa: E402
 from omlx.cache.inkling_segments import (  # noqa: E402
     InklingSegmentStore,
     SegmentMissingError,
+    _prefill_batched_option_logits,
     is_inkling_model,
 )
 from omlx.engine.base import BaseEngine  # noqa: E402
@@ -168,24 +170,31 @@ def test_segment_stitch_assembly_and_batched_decisions():
         store.assemble_cache(model, tok, "inkling-test", [s1.segment_id, "deadbeef"])
     assert exc.value.missing == ["deadbeef"]
 
-    cache_notail, reprefill, total_tok = store.assemble_cache(
+    cache_notail, reprefill, total_tok, reused_tok = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2.segment_id]
     )
-    assert len(reprefill) == model.window
-    assert cache_notail[0].offset == total_tok - model.window
+    assert len(reprefill) > 0
+    assert reused_tok > 0 and total_tok > reused_tok
+    assert cache_notail[0].offset == total_tok - len(reprefill)
 
-    # Single-file mount with keep_tail=True skips re-prefill; multi-file always re-prefills last <=window tokens in context.
-    cache_tail1, reprefill_tail1, total_tok_tail1 = store.assemble_cache(
+    # Single-file mount with keep_tail=True skips re-prefill; trailing_tokens reduces trim.
+    cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1 = store.assemble_cache(
         model, tok, "inkling-test", [s2_tail.segment_id]
     )
     assert reprefill_tail1 == []
-    assert cache_tail1[0].offset == total_tok_tail1
+    assert cache_tail1[0].offset == total_tok_tail1 == reused_tail1
 
-    cache_tail2, reprefill_tail2, total_tok_tail2 = store.assemble_cache(
+    _, reprefill_trimmed, _, _ = store.assemble_cache(
+        model, tok, "inkling-test", [s1.segment_id], trailing_tokens=model.window
+    )
+    assert reprefill_trimmed == []
+
+    cache_tail2, reprefill_tail2, total_tok_tail2, reused_tail2 = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2_tail.segment_id]
     )
-    assert len(reprefill_tail2) == model.window
-    assert cache_tail2[0].offset == total_tok_tail2 - model.window
+    assert len(reprefill_tail2) > 0
+    assert cache_tail2[0].offset == total_tok_tail2 - len(reprefill_tail2)
+    assert reused_tail2 < total_tok_tail2
 
     questions = [
         PredicateQuestion(type="predicate", name="q1", instructions="Has alpha?"),
@@ -223,6 +232,32 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert res["answers"][0]["probability"] == pytest.approx(
         res_q1["answers"][0]["probability"], abs=1e-3
     )
+
+
+def test_inkling_option_logits_avoid_bf16_ulp_ties():
+    head = nn.Linear(64, 4, bias=False)
+    row0 = mx.concatenate([mx.full((32,), 0.75), mx.full((32,), 0.000625)])
+    head.weight = mx.stack([row0, mx.zeros((64,)), mx.zeros((64,)), mx.zeros((64,))]).astype(
+        mx.bfloat16
+    )
+
+    h_a = mx.ones((1, 1, 64), dtype=mx.bfloat16)
+    h_b = mx.concatenate(
+        [mx.ones((1, 1, 32), dtype=mx.bfloat16), mx.full((1, 1, 32), 2.0, dtype=mx.bfloat16)],
+        axis=2,
+    )
+    assert float(head(h_a)[0, 0, 0]) == float(head(h_b)[0, 0, 0])
+
+    class _StubBody:
+        _reference_visits = None
+
+        def __call__(self, chunk, cache, embeds, capture=None):
+            del chunk, cache, embeds, capture
+            return mx.concatenate([h_a, h_b], axis=0)
+
+    stub = SimpleNamespace(model=_StubBody(), lm_head=head, _softcap=30.0)
+    out = _prefill_batched_option_logits(stub, [[1], [1]], [], mx.array([0, 1]))
+    assert float(out[1, 0]) > float(out[0, 0])
 
 
 def test_segments_and_systemone_http_endpoints(monkeypatch, tmp_path):
