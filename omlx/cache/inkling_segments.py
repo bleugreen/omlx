@@ -109,6 +109,17 @@ def _stitch_separator_ids(tokenizer: Any, index: int, seg: InklingSegment) -> li
     )
 
 
+def _reset_conv_states(cache: list, global_set: set[int]) -> None:
+    # Invariant: reset width-4 conv states across discontiguous cartridge jumps
+    # while preserving sliding-window KEYS/VALUES/PADDING so link headers stay visible.
+    for idx, entry in enumerate(cache):
+        if idx in global_set or not hasattr(entry, "cache"):
+            continue
+        base = inkling_cache.CONV if isinstance(entry, inkling_cache.ArraysCache) else 0
+        end = min(len(entry.cache), base + 4)
+        entry.cache[base:end] = [None] * (end - base)
+
+
 def _append_global_kv(
     inner: Any,
     cache: list,
@@ -1023,6 +1034,7 @@ class InklingSegmentStore:
                     inner, cache, global_indices, seg, needed
                 )
                 reused_tokens += mounted_seg
+                _reset_conv_states(cache, global_set)
                 reprefill_ids = (
                     [] if needed == 0 else seg.tail_ids[-needed:].tolist()
                 ) + sep_ids
@@ -1030,6 +1042,7 @@ class InklingSegmentStore:
                 return cache, reprefill_ids, total_tokens, reused_tokens
             mounted_seg = _append_global_kv(inner, cache, global_indices, seg, 0)
             reused_tokens += mounted_seg
+            _reset_conv_states(cache, global_set)
             _prefill_tokens(inner, sep_ids, cache)
             total_tokens += mounted_seg + len(sep_ids)
         raise RuntimeError("unreachable")

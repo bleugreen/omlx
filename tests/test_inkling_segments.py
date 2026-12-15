@@ -118,6 +118,7 @@ class _TinyInklingModel:
                 win_k = mx.concatenate([prev_k, k_in], axis=2)[:, :, -self.window :, :]
             cache[2].cache[inkling_cache.KEYS] = win_k
             cache[2].cache[inkling_cache.VALUES] = win_k
+            cache[2].cache[inkling_cache.CONV] = x[:, -1:, :]
             cache[2].cache[inkling_cache.PADDING] = mx.zeros((batch,), dtype=mx.int32)
             # Global NoPE attention summary + local sliding mean
             ctx_global = mx.mean(v_all, axis=2)  # (B, 1, D)
@@ -194,6 +195,13 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert len(reprefill) > 0
     assert reused_tok > 0 and total_tok > reused_tok
     assert cache_notail[0].offset == total_tok - len(reprefill)
+    assert all(slot is None for slot in cache_notail[1].cache)
+    assert all(
+        slot is None
+        for slot in cache_notail[2].cache[inkling_cache.CONV : inkling_cache.CONV + 4]
+    )
+    assert cache_notail[2].cache[inkling_cache.KEYS] is not None
+    assert cache_notail[2].cache[inkling_cache.VALUES] is not None
 
     # Single-file mount with keep_tail=True skips re-prefill; trailing_tokens reduces trim.
     cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1 = store.assemble_cache(
