@@ -38,9 +38,16 @@ from ..patches.inkling2 import cache as inkling_cache
 from ..patches.inkling2.processing import Inkling2ImageProcessor
 
 DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
+CODEC_AFFINE4_G64 = "affine4_g64"
+CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
+DEFAULT_SEGMENT_CODEC = CODEC_KIVI2_G64_SINK16
+_SUPPORTED_CODECS = frozenset({CODEC_AFFINE4_G64, CODEC_KIVI2_G64_SINK16})
 _PREFILL_STEP = 2048
 _QUANT_BITS = 4
 _QUANT_GROUP_SIZE = 64
+_KIVI2_BITS = 2
+_KIVI2_GROUP_SIZE = 64
+_KIVI2_SINK_TOKENS = 16
 _MAX_TAIL_BATCH = 8
 _TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 _MIN_STORE_BYTES = 1024**3
@@ -120,6 +127,63 @@ def _reset_conv_states(cache: list, global_set: set[int]) -> None:
         entry.cache[base:end] = [None] * (end - base)
 
 
+def _pack_kv(
+    k: mx.array, v: mx.array, codec: str
+) -> tuple[tuple[mx.array, ...], tuple[mx.array, ...]]:
+    if codec == CODEC_AFFINE4_G64:
+        return (
+            mx.quantize(k, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS),
+            mx.quantize(v, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS),
+        )
+    if codec == CODEC_KIVI2_G64_SINK16:
+        tokens = int(k.shape[2])
+        sink = min(_KIVI2_SINK_TOKENS, tokens)
+        k_head = mx.contiguous(k[:, :, :sink, :])
+        v_head = mx.contiguous(v[:, :, :sink, :])
+        if tokens <= sink:
+            return (k_head,), (v_head,)
+        # Invariant: KIVI quantizes Keys per-channel along T and Values per-token
+        # along D while keeping the leading sink/header tokens in BF16.
+        kt = k[:, :, sink:, :].transpose(0, 1, 3, 2)
+        pad = (-int(kt.shape[-1])) % _KIVI2_GROUP_SIZE
+        if pad:
+            kt = mx.pad(kt, [(0, 0), (0, 0), (0, 0), (0, pad)])
+        kq, ks, kb = mx.quantize(kt, group_size=_KIVI2_GROUP_SIZE, bits=_KIVI2_BITS)
+        vq, vs, vb = mx.quantize(
+            v[:, :, sink:, :], group_size=_KIVI2_GROUP_SIZE, bits=_KIVI2_BITS
+        )
+        return (k_head, kq, ks, kb), (v_head, vq, vs, vb)
+    raise ValueError(f"Unsupported Inkling segment codec: {codec!r}")
+
+
+def _unpack_kv(
+    qk: tuple[mx.array, ...], qv: tuple[mx.array, ...], tokens: int, codec: str
+) -> tuple[mx.array, mx.array]:
+    if codec == CODEC_AFFINE4_G64:
+        return (
+            mx.dequantize(*qk, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS),
+            mx.dequantize(*qv, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS),
+        )
+    if codec == CODEC_KIVI2_G64_SINK16:
+        if len(qk) == 1:
+            return qk[0], qv[0]
+        k_head, kq, ks, kb = qk
+        v_head, vq, vs, vb = qv
+        body_len = tokens - int(k_head.shape[2])
+        kt = mx.dequantize(
+            kq, ks, kb, group_size=_KIVI2_GROUP_SIZE, bits=_KIVI2_BITS
+        )[..., :body_len]
+        k_body = kt.transpose(0, 1, 3, 2).astype(k_head.dtype)
+        v_body = mx.dequantize(
+            vq, vs, vb, group_size=_KIVI2_GROUP_SIZE, bits=_KIVI2_BITS
+        ).astype(v_head.dtype)
+        return (
+            mx.concatenate([k_head, k_body], axis=-2),
+            mx.concatenate([v_head, v_body], axis=-2),
+        )
+    raise ValueError(f"Unsupported Inkling segment codec: {codec!r}")
+
+
 def _append_global_kv(
     inner: Any,
     cache: list,
@@ -133,8 +197,7 @@ def _append_global_kv(
     to_eval: list[mx.array] = []
     for kv_idx in global_indices:
         qk, qv = seg.global_kv[kv_idx]
-        k_part = mx.dequantize(*qk, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS)
-        v_part = mx.dequantize(*qv, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS)
+        k_part, v_part = _unpack_kv(qk, qv, seg.tokens, seg.codec)
         if trim > 0:
             k_part = k_part[..., :-trim, :]
             v_part = v_part[..., :-trim, :]
@@ -257,16 +320,20 @@ def _sample_next_token(logits: mx.array, temperature: float, top_p: float) -> in
     return int(mx.random.categorical(mx.log(mx.maximum(probs, 1e-12))).item())
 
 
-def _segment_digest(model_key: str, frame: str, path: str, content: str) -> str:
+def _segment_digest(
+    model_key: str,
+    frame: str,
+    path: str,
+    content: str,
+    codec: str = DEFAULT_SEGMENT_CODEC,
+) -> str:
     digest = hashlib.sha256()
-    for part in (
-        model_key,
-        frame,
-        str(_QUANT_BITS),
-        str(_QUANT_GROUP_SIZE),
-        path,
-        content,
-    ):
+    codec_parts = (
+        (str(_QUANT_BITS), str(_QUANT_GROUP_SIZE))
+        if codec == CODEC_AFFINE4_G64
+        else (codec,)
+    )
+    for part in (model_key, frame, *codec_parts, path, content):
         encoded = part.encode("utf-8")
         digest.update(len(encoded).to_bytes(8, "little"))
         digest.update(encoded)
@@ -674,7 +741,7 @@ def _snapshot_tail(cache: list, global_indices: set[int]) -> tuple[dict, int]:
 
 @dataclass
 class InklingSegment:
-    """Compact 4-bit global NoPE KV slice for one framed document."""
+    """Compact quantized global NoPE KV slice for one framed document."""
 
     segment_id: str
     model_key: str
@@ -684,6 +751,7 @@ class InklingSegment:
     global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]]
     tail_ids: np.ndarray
     kv_bytes: int
+    codec: str = DEFAULT_SEGMENT_CODEC
     tail: dict[int, tuple[str, int, tuple]] | None = None
     tail_bytes: int = 0
 
@@ -699,7 +767,11 @@ class InklingSegmentStore:
         self,
         max_bytes: int | None = None,
         disk_dir: str | Path | None = None,
+        codec: str = DEFAULT_SEGMENT_CODEC,
     ):
+        if codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported Inkling segment codec: {codec!r}")
+        self.codec = codec
         self.max_bytes = (
             _default_store_bytes() if max_bytes is None else max(0, int(max_bytes))
         )
@@ -762,6 +834,8 @@ class InklingSegmentStore:
             "frame": seg.frame,
             "path": seg.path,
             "tokens": seg.tokens,
+            "codec": seg.codec,
+            "codec_version": 2 if seg.codec == CODEC_KIVI2_G64_SINK16 else 1,
             "kv_indices": sorted(seg.global_kv),
             "quant_parts": len(next(iter(seg.global_kv.values()))[0]),
         }
@@ -776,11 +850,18 @@ class InklingSegmentStore:
         if not (weights_path.is_file() and meta_path.is_file()):
             return None
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        codec = str(meta.get("codec", CODEC_AFFINE4_G64))
+        if codec not in _SUPPORTED_CODECS:
+            return None
+        parts = int(meta["quant_parts"])
+        if codec == CODEC_AFFINE4_G64 and parts != 3:
+            return None
+        if codec == CODEC_KIVI2_G64_SINK16 and parts not in (1, 4):
+            return None
         arrays = mx.load(str(weights_path))
         # Invariant: materialize on the loading thread so lazy graphs never
         # capture a CPU stream belonging to another thread.
         mx.eval(list(arrays.values()))
-        parts = int(meta["quant_parts"])
         global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
         kv_bytes = 0
         for kv_idx in meta["kv_indices"]:
@@ -798,6 +879,7 @@ class InklingSegmentStore:
             global_kv=global_kv,
             tail_ids=tail_ids,
             kv_bytes=kv_bytes,
+            codec=codec,
         )
 
     def _insert(self, seg: InklingSegment) -> None:
@@ -844,7 +926,12 @@ class InklingSegmentStore:
         if not (weights_path.is_file() and meta_path.is_file()):
             return False
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        return meta.get("model_key") == model_key and meta.get("frame") == frame
+        codec = str(meta.get("codec", CODEC_AFFINE4_G64))
+        return (
+            codec in _SUPPORTED_CODECS
+            and meta.get("model_key") == model_key
+            and meta.get("frame") == frame
+        )
 
     def missing_segments(
         self,
@@ -885,10 +972,14 @@ class InklingSegmentStore:
         *,
         frame: str = DEFAULT_SEGMENT_FRAME,
         keep_tail: bool = False,
+        codec: str | None = None,
     ) -> tuple[InklingSegment, bool]:
-        """Build or reuse a content-addressed 4-bit global NoPE KV segment."""
+        """Build or reuse a content-addressed global NoPE KV segment."""
         inner = _unwrap_inkling(model)
-        seg_id = _segment_digest(model_key, frame, path, content)
+        active_codec = self.codec if codec is None else codec
+        if active_codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported Inkling segment codec: {active_codec!r}")
+        seg_id = _segment_digest(model_key, frame, path, content, active_codec)
         existing = self.get(seg_id)
         if existing is not None and (not keep_tail or existing.tail is not None):
             return existing, False
@@ -912,8 +1003,7 @@ class InklingSegmentStore:
             # quantization so the prefill buffer can be released.
             k = mx.contiguous(c.keys[..., sink_len : c.offset, :])
             v = mx.contiguous(c.values[..., sink_len : c.offset, :])
-            qk = mx.quantize(k, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS)
-            qv = mx.quantize(v, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS)
+            qk, qv = _pack_kv(k, v, active_codec)
             global_kv[kv_idx] = (qk, qv)
             to_eval.extend(qk)
             to_eval.extend(qv)
@@ -938,6 +1028,7 @@ class InklingSegmentStore:
             global_kv=global_kv,
             tail_ids=np.asarray(file_ids[-window:], dtype=np.int32),
             kv_bytes=kv_bytes,
+            codec=active_codec,
             tail=tail,
             tail_bytes=tail_bytes,
         )

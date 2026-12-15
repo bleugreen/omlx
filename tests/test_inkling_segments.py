@@ -26,6 +26,8 @@ from omlx.api.decisions_models import (  # noqa: E402
 )
 from omlx.cache.inkling_segments import (  # noqa: E402
     InklingAdapterRegistry,
+    CODEC_AFFINE4_G64,
+    CODEC_KIVI2_G64_SINK16,
     InklingSegmentStore,
     SegmentMissingError,
     _prefill_batched_option_logits,
@@ -975,3 +977,54 @@ def test_alora_train_b4_collate_peft_export_and_reload(monkeypatch, tmp_path):
     assert r_reload.status_code == 200
     assert r_reload.json()["evicted"] == 1
     assert r_reload.json()["resident"] == []
+
+
+def test_inkling_segment_codec_versioning_and_kivi2_roundtrip(tmp_path):
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+    body = "pub fn compute(x: u64) -> u64 { x.wrapping_mul(31) + 7 }\n" * 6
+
+    store_k2 = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg_k2, built_k2 = store_k2.build_segment(
+        model, tok, "inkling-test", "src/math.rs", body, keep_tail=False
+    )
+    assert built_k2 is True
+    assert seg_k2.codec == CODEC_KIVI2_G64_SINK16
+    meta_k2 = json.loads((tmp_path / f"{seg_k2.segment_id}.json").read_text(encoding="utf-8"))
+    assert meta_k2["codec"] == CODEC_KIVI2_G64_SINK16
+    assert meta_k2["codec_version"] == 2
+
+    # Same content under legacy 4-bit codec produces a distinct segment_id (zero collision)
+    # and kivi2 uses fewer KV bytes than affine4.
+    store_a4 = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024, disk_dir=tmp_path, codec=CODEC_AFFINE4_G64
+    )
+    seg_a4, built_a4 = store_a4.build_segment(
+        model, tok, "inkling-test", "src/math.rs", body, keep_tail=False
+    )
+    assert built_a4 is True
+    assert seg_a4.segment_id != seg_k2.segment_id
+    assert seg_k2.kv_bytes < seg_a4.kv_bytes
+
+    # Strip codec field on the affine4 header to verify legacy v1 disk compatibility.
+    a4_meta_path = tmp_path / f"{seg_a4.segment_id}.json"
+    a4_meta = json.loads(a4_meta_path.read_text(encoding="utf-8"))
+    a4_meta.pop("codec", None)
+    a4_meta.pop("codec_version", None)
+    a4_meta_path.write_text(json.dumps(a4_meta), encoding="utf-8")
+
+    reloaded = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    got_k2 = reloaded.get(seg_k2.segment_id)
+    got_a4 = reloaded.get(seg_a4.segment_id)
+    assert got_k2 is not None and got_k2.codec == CODEC_KIVI2_G64_SINK16
+    assert got_a4 is not None and got_a4.codec == CODEC_AFFINE4_G64
+    c_k2, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_k2.segment_id])
+    c_a4, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_a4.segment_id])
+    assert c_k2[0].offset == c_a4[0].offset
+
+    # Unknown future codec headers are rejected safely as misses.
+    bad_meta = dict(meta_k2, codec="kivi1_unknown", codec_version=99)
+    (tmp_path / "future_bad.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+    (tmp_path / "future_bad.safetensors").write_bytes(b"")
+    assert reloaded.has_segment("future_bad", "inkling-test") is False
+    assert reloaded.get("future_bad") is None
