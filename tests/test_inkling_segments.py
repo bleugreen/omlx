@@ -36,6 +36,11 @@ from omlx.cache.inkling_segments import (  # noqa: E402
 from omlx.engine.base import BaseEngine  # noqa: E402
 from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
+from omlx.patches.inkling2.alora_train import (  # noqa: E402
+    collate_inkling_caches,
+    export_inkling_peft_adapter,
+    init_inkling_alora,
+)
 from omlx.patches.inkling2 import differentiable_tail  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, Inkling2TextModel, TextArgs  # noqa: E402
 
@@ -875,3 +880,84 @@ def test_inkling_differentiable_tail_and_stacked_3d_alora(tmp_path):
             for g in (ga, gb):
                 assert not bool(mx.any(mx.isnan(g)).item())
                 assert float(mx.max(mx.abs(g)).item()) > 0.0
+
+
+def test_alora_train_b4_collate_peft_export_and_reload(monkeypatch, tmp_path):
+    mx.random.seed(29)
+    text_args = TextArgs(
+        hidden_size=32,
+        num_hidden_layers=2,
+        vocab_size=64,
+        unpadded_vocab_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=16,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=8,
+        local_layer_ids=[0],
+        sconv_kernel_size=2,
+        n_layers_per_attn_res_block=2,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        intermediate_size=16,
+        expert_formats=["nvfp4", "nvfp4"],
+    )
+    body = Inkling2TextModel(text_args)
+    wrapper = SimpleNamespace(
+        args=SimpleNamespace(text=text_args), model=body, layers=body.layers
+    )
+    mx.eval(body.parameters())
+
+    params = init_inkling_alora(wrapper, global_rank=4, swa_rank=2, seed=5)
+    for idx in params:
+        for name, (a, b) in params[idx].items():
+            params[idx][name] = (a, mx.full(b.shape, 0.05, dtype=b.dtype))
+    mx.eval(params)
+
+    export_dir = export_inkling_peft_adapter(
+        params, tmp_path / "rust-exported", base_model="Inkling-2-Mini"
+    )
+    reg = InklingAdapterRegistry(max_bytes=16 * 1024 * 1024)
+    loaded = reg.get(wrapper, "inkling-test", "rust-exported", export_dir)
+    assert loaded.ranks == (2, 4)
+    for idx, projs in params.items():
+        for name, (a, b) in projs.items():
+            la, lb = loaded.layers[idx][name]
+            assert float(mx.max(mx.abs(a - la)).item()) == 0.0
+            assert float(mx.max(mx.abs(b - lb)).item()) == 0.0
+
+    # Verify heterogeneous-length cache collation sets exact left_padding.
+    c1 = [KVCache(), ArraysCache(4), inkling_cache.ArraysCache(window=8)]
+    c2 = [KVCache(), ArraysCache(4), inkling_cache.ArraysCache(window=8)]
+    c1[0].update_and_fetch(mx.ones((1, 1, 3, 16)), mx.ones((1, 1, 3, 16)))
+    c2[0].update_and_fetch(mx.ones((1, 1, 5, 16)), mx.ones((1, 1, 5, 16)))
+    c1[1].cache[0] = mx.ones((1, 1, 16))
+    c2[1].cache[0] = mx.ones((1, 1, 16))
+    c1[2].cache[inkling_cache.KEYS] = mx.ones((1, 1, 3, 16))
+    c1[2].cache[inkling_cache.VALUES] = mx.ones((1, 1, 3, 16))
+    c2[2].cache[inkling_cache.KEYS] = mx.ones((1, 1, 5, 16))
+    c2[2].cache[inkling_cache.VALUES] = mx.ones((1, 1, 5, 16))
+    batched = collate_inkling_caches([c1, c2], stop_grad=True)
+    assert batched[0].left_padding.tolist() == [2, 0]
+    assert batched[2].cache[inkling_cache.PADDING].tolist() == [2, 0]
+
+    # Verify POST /v1/adapters/reload evicts and rescans cleanly.
+    class _Pool:
+        def discover_models(self):
+            return None
+
+        def lora_adapters(self):
+            return {"rust-exported": str(export_dir)}
+
+    monkeypatch.setattr(server._server_state, "engine_pool", _Pool())
+    monkeypatch.setattr(server._server_state, "inkling_adapter_registry", reg)
+    monkeypatch.setattr(server._server_state, "api_key", None)
+    client = TestClient(server.app)
+    r_reload = client.post("/v1/adapters/reload", json={"name": "rust-exported"})
+    assert r_reload.status_code == 200
+    assert r_reload.json()["evicted"] == 1
+    assert r_reload.json()["resident"] == []
