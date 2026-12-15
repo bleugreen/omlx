@@ -931,14 +931,18 @@ class BatchedEngine(BaseEngine):
             add_generation_prompt: Overrides the partial-derived default, used
                 to render the same messages without the generation prompt.
         """
-        if hasattr(self._tokenizer, "apply_chat_template"):
-            if is_partial is None:
-                is_partial = detect_and_strip_partial(messages)
-            else:
-                # Server already resolved partial; just clean residual keys
-                # so the chat template never sees the non-standard field.
-                for msg in messages:
-                    msg.pop("partial", None)
+        if is_partial is None:
+            is_partial = detect_and_strip_partial(messages)
+        else:
+            # Server already resolved partial; just clean residual keys
+            # so the chat template never sees the non-standard field.
+            for msg in messages:
+                msg.pop("partial", None)
+        has_template = callable(getattr(self._tokenizer, "apply_chat_template", None)) and (
+            not hasattr(self._tokenizer, "chat_template")
+            or bool(self._tokenizer.chat_template)
+        )
+        if has_template:
             template_kwargs = {
                 "tokenize": False,
                 "add_generation_prompt": (
@@ -986,8 +990,14 @@ class BatchedEngine(BaseEngine):
                 logger.error(f"Chat template rendering failed: {e}")
                 raise
         else:
+            if is_partial and messages and messages[-1].get("role") == "assistant":
+                # Invariant: end right at the assistant prefix (e.g. "Answer:") with no
+                # trailing space so base-model BPE leading-space tokens align naturally.
+                body = "\n\n".join(str(m.get("content", "")) for m in messages[:-1])
+                prefix = str(messages[-1].get("content", ""))
+                return f"{body}\n{prefix}" if body else prefix
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
-            return prompt + "\nassistant:"
+            return prompt if add_generation_prompt is False else prompt + "\nassistant:"
 
     def count_chat_tokens(
         self,

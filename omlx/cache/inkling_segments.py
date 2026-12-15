@@ -218,7 +218,17 @@ def _frame_text(path: str, content: str) -> str:
     return f"\n// === FILE: {path} ===\n{content}\n" if path else f"\n{content}\n"
 
 
+def _has_chat_template(tokenizer: Any) -> bool:
+    if not callable(getattr(tokenizer, "apply_chat_template", None)):
+        return False
+    if hasattr(tokenizer, "chat_template"):
+        return bool(tokenizer.chat_template)
+    return True
+
+
 def _sink_prefix_ids(tokenizer: Any) -> list[int]:
+    if not _has_chat_template(tokenizer):
+        return list(tokenizer.encode("Reference files:\n", add_special_tokens=False))
     rendered = tokenizer.apply_chat_template(
         [{"role": "user", "content": f"Reference files:\n{_SENTINEL}"}],
         tokenize=False,
@@ -231,6 +241,14 @@ def _sink_prefix_ids(tokenizer: Any) -> list[int]:
 
 
 def _question_tail_ids(tokenizer: Any, question_text: str) -> list[int]:
+    if not _has_chat_template(tokenizer):
+        # Invariant: end right at ANSWER_PREFIX ("Answer:") with no trailing space
+        # so base-model BPE leading-space option tokens (" A", " B") align naturally.
+        return list(
+            tokenizer.encode(
+                f"\n\n{question_text}\n{ANSWER_PREFIX}", add_special_tokens=False
+            )
+        )
     rendered = tokenizer.apply_chat_template(
         [
             {
@@ -274,6 +292,14 @@ def _chat_tail_ids(tokenizer: Any, messages: list[dict[str, Any]]) -> list[int]:
     if not injected:
         rendered_messages.insert(
             0, {"role": "user", "content": f"Reference files:\n{_SENTINEL}"}
+        )
+    if not _has_chat_template(tokenizer):
+        parts = [f"{m['role']}: {m['content']}" for m in rendered_messages]
+        rendered = "\n".join(parts)
+        if rendered_messages[-1].get("role") != "assistant":
+            rendered += "\nassistant:"
+        return list(
+            tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
         )
     rendered = tokenizer.apply_chat_template(
         rendered_messages,

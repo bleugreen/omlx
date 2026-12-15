@@ -30,12 +30,16 @@ from omlx.cache.inkling_segments import (  # noqa: E402
     CODEC_KIVI2_G64_SINK16,
     InklingSegmentStore,
     SegmentMissingError,
+    _chat_tail_ids,
     _prefill_batched_option_logits,
+    _question_tail_ids,
+    _sink_prefix_ids,
     _stack_adapters_for_slots,
     active_inkling_adapter,
     is_inkling_model,
 )
 from omlx.engine.base import BaseEngine  # noqa: E402
+from omlx.engine.batched import BatchedEngine  # noqa: E402
 from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
 from omlx.patches.inkling2.alora_train import (  # noqa: E402
@@ -1028,3 +1032,52 @@ def test_inkling_segment_codec_versioning_and_kivi2_roundtrip(tmp_path):
     (tmp_path / "future_bad.safetensors").write_bytes(b"")
     assert reloaded.has_segment("future_bad", "inkling-test") is False
     assert reloaded.get("future_bad") is None
+
+
+def test_base_model_plain_text_fallback_without_chat_template():
+    class _BaseTokenizer(_TinyInklingTokenizer):
+        chat_template = None
+
+        def __init__(self):
+            self.seen: list[str] = []
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            self.seen.append(text)
+            return super().encode(text, add_special_tokens=add_special_tokens)
+
+        def apply_chat_template(self, *args, **kwargs):
+            raise ValueError("Cannot use chat template functions because tokenizer.chat_template is not set")
+
+    tok = _BaseTokenizer()
+    _sink_prefix_ids(tok)
+    _question_tail_ids(tok, "Question: Compiles?\nOptions:\nA. Yes\nB. No")
+    _chat_tail_ids(tok, [{"role": "user", "content": "Explain."}])
+    assert tok.seen[0] == "Reference files:\n"
+    assert tok.seen[1].endswith("\nAnswer:") and not tok.seen[1].endswith(" ")
+    assert tok.seen[2].endswith("\nassistant:") and not tok.seen[2].endswith(" ")
+
+    # Non-segment BatchedEngine._apply_chat_template also ends cleanly at Answer: with no trailing space.
+    engine = object.__new__(BatchedEngine)
+    engine._tokenizer = tok
+    engine._enable_thinking = None
+    rendered = engine._apply_chat_template(
+        [
+            {"role": "user", "content": "fn main() {}\n\nQuestion: Compiles?"},
+            {"role": "assistant", "content": "Answer:"},
+        ],
+        is_partial=True,
+    )
+    assert rendered.endswith("\nAnswer:") and not rendered.endswith(" ")
+
+    # Full segment build + decide_segments works cleanly on Base tokenizer.
+    model = _TinyInklingModel(window=8)
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024)
+    seg, _ = store.build_segment(model, tok, "inkling-base", "src/lib.rs", "pub fn f() -> u32 { 1 }")
+    res = store.decide_segments(
+        model,
+        tok,
+        "inkling-base",
+        [seg.segment_id],
+        [PredicateQuestion(type="predicate", name="ok", instructions="Compiles?")],
+    )
+    assert res["answers"][0]["type"] == "predicate"
