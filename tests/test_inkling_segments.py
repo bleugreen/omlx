@@ -952,6 +952,12 @@ def test_alora_train_b4_collate_peft_export_and_reload(monkeypatch, tmp_path):
     batched = collate_inkling_caches([c1, c2], stop_grad=True)
     assert batched[0].left_padding.tolist() == [2, 0]
     assert batched[2].cache[inkling_cache.PADDING].tolist() == [2, 0]
+    batched_pad = collate_inkling_caches([c1, c2], stop_grad=True, pad_prefix_to=8, pad_swa_to=8)
+    assert batched_pad[0].left_padding.tolist() == [5, 3]
+    assert batched_pad[0].offset.tolist() == [3, 5]
+    assert batched_pad[0].keys.shape[2] == 8
+    assert batched_pad[2].cache[inkling_cache.PADDING].tolist() == [5, 3]
+    assert batched_pad[2].cache[inkling_cache.KEYS].shape[2] == 8
 
     # Verify POST /v1/adapters/reload evicts and rescans cleanly.
     class _Pool:

@@ -47,7 +47,7 @@ def init_inkling_alora(
         rank = swa_rank if attn.sliding else global_rank
         if rank <= 0:
             continue
-        hidden = int(inner.args.text.hidden_size)
+        hidden = int(getattr(inner.args, "text", inner.args).hidden_size)
         dq = int(attn.n_heads * attn.head_dim)
         dkv = int(attn.dkv)
         dims = {
@@ -106,11 +106,56 @@ def stop_gradient_cache(cache: list) -> list:
     return out
 
 
-def collate_inkling_caches(caches: Sequence[list], *, stop_grad: bool = True) -> list:
+def _next_bucket(value: int, step: int) -> int:
+    if value <= 0:
+        return 0
+    return ((value + step - 1) // step) * step
+
+
+def _pad_batch_kv(cache: BatchKVCache, target_len: int) -> BatchKVCache:
+    if cache.keys is None or cache._idx >= target_len:
+        return cache
+    pad = target_len - cache._idx
+    # Invariant: left-pad keys/values and bump _idx + left_padding while keeping
+    # offset equal to each row's exact unpadded token count for global log_tau.
+    cache.keys = mx.pad(cache.keys[..., : cache._idx, :], [(0, 0), (0, 0), (pad, 0), (0, 0)])
+    cache.values = mx.pad(cache.values[..., : cache._idx, :], [(0, 0), (0, 0), (pad, 0), (0, 0)])
+    cache.left_padding = cache.left_padding + pad
+    cache._idx = target_len
+    return cache
+
+
+def _pad_swa_cache(cache: inkling_cache.ArraysCache, target_len: int) -> inkling_cache.ArraysCache:
+    keys = cache.cache[inkling_cache.KEYS]
+    values = cache.cache[inkling_cache.VALUES]
+    if keys is None or values is None:
+        return cache
+    cap = min(target_len, int(cache.window)) if cache.window else target_len
+    cur = int(keys.shape[2])
+    if cur >= cap:
+        return cache
+    pad = cap - cur
+    cache.cache[inkling_cache.KEYS] = mx.pad(keys, [(0, 0), (0, 0), (pad, 0), (0, 0)])
+    cache.cache[inkling_cache.VALUES] = mx.pad(values, [(0, 0), (0, 0), (pad, 0), (0, 0)])
+    prev_pad = cache.cache[inkling_cache.PADDING]
+    if prev_pad is None:
+        cache.cache[inkling_cache.PADDING] = mx.full((keys.shape[0],), pad, dtype=mx.int32)
+    else:
+        cache.cache[inkling_cache.PADDING] = prev_pad + pad
+    return cache
+
+
+def collate_inkling_caches(
+    caches: Sequence[list],
+    *,
+    stop_grad: bool = True,
+    pad_prefix_to: int | None = None,
+    pad_swa_to: int | None = None,
+) -> list:
     """Merge B >= 1 heterogeneous-length Inkling 2 caches into one left-padded batch cache."""
     if not caches:
         raise ValueError("caches must be non-empty")
-    if len(caches) == 1:
+    if len(caches) == 1 and pad_prefix_to is None and pad_swa_to is None:
         return stop_gradient_cache(caches[0]) if stop_grad else clone_inkling_cache(caches[0])
     merged = []
     for slot_idx in range(len(caches[0])):
@@ -127,8 +172,12 @@ def collate_inkling_caches(caches: Sequence[list], *, stop_grad: bool = True) ->
                 tc.offset = e.offset
                 trimmed.append(tc)
             joined = BatchKVCache.merge(trimmed)
+            if pad_prefix_to is not None:
+                joined = _pad_batch_kv(joined, pad_prefix_to)
         elif isinstance(first, inkling_cache.ArraysCache):
             joined = inkling_cache.ArraysCache.merge(entries)
+            if pad_swa_to is not None:
+                joined = _pad_swa_cache(joined, pad_swa_to)
         elif isinstance(first, ArraysCache):
             joined = ArraysCache(len(first.cache))
             joined.cache = [
@@ -188,6 +237,9 @@ def batched_tail_option_logits(
     lora_params: dict[int, dict[str, tuple[mx.array, mx.array]]] | None = None,
     *,
     differentiable: bool = True,
+    pad_prefix_to: int | None = None,
+    pad_tail_to: int | None = None,
+    pad_swa_to: int | None = None,
 ) -> mx.array:
     """Run one micro-batched B >= 1 right-padded tail forward over frozen 4-bit Inkling caches."""
     if len(prefix_caches) != len(tail_token_lists) or not tail_token_lists:
@@ -196,13 +248,20 @@ def batched_tail_option_logits(
     batch_size = len(tail_token_lists)
     lengths = [len(t) for t in tail_token_lists]
     max_len = max(lengths)
+    if pad_tail_to is not None and pad_tail_to > max_len:
+        max_len = pad_tail_to
     padded = np.zeros((batch_size, max_len), dtype=np.int32)
     for row, toks in enumerate(tail_token_lists):
         padded[row, : len(toks)] = toks
     tokens = mx.array(padded)
     target_pos = mx.array([n - 1 for n in lengths], dtype=mx.int32)
 
-    batch_cache = collate_inkling_caches(prefix_caches, stop_grad=differentiable)
+    batch_cache = collate_inkling_caches(
+        prefix_caches,
+        stop_grad=differentiable,
+        pad_prefix_to=pad_prefix_to,
+        pad_swa_to=pad_swa_to,
+    )
     if differentiable:
         with differentiable_tail(), active_inkling_adapter(inner, lora_params):
             h = inner.model(tokens, batch_cache, None, capture={})
@@ -278,3 +337,171 @@ def export_inkling_peft_adapter(
     tmp_cfg.write_text(json.dumps(config, indent=2), encoding="utf-8")
     os.replace(tmp_cfg, folder / "adapter_config.json")
     return folder
+
+
+def _pack_batch_cache(batch_cache: list) -> tuple[tuple, list[mx.array]]:
+    spec: list[tuple] = []
+    arrays: list[mx.array] = []
+    for entry in batch_cache:
+        if isinstance(entry, BatchKVCache):
+            has_kv = entry.keys is not None
+            spec.append(("bkv", has_kv, int(entry._idx)))
+            if has_kv:
+                arrays.append(entry.keys)
+                arrays.append(entry.values)
+            arrays.append(entry.offset)
+            arrays.append(entry.left_padding)
+        elif isinstance(entry, inkling_cache.ArraysCache):
+            mask = tuple(arr is not None for arr in entry.cache)
+            spec.append(("swa", len(entry.cache), int(entry.window or 0), mask))
+            for arr in entry.cache:
+                if arr is not None:
+                    arrays.append(arr)
+        elif isinstance(entry, ArraysCache):
+            mask = tuple(arr is not None for arr in entry.cache)
+            spec.append(("arr", len(entry.cache), mask))
+            for arr in entry.cache:
+                if arr is not None:
+                    arrays.append(arr)
+        else:
+            raise TypeError(f"Unsupported collated cache entry: {type(entry)!r}")
+    return tuple(spec), arrays
+
+
+def _unpack_batch_cache(spec: tuple, arrays: Sequence[mx.array]) -> list:
+    out: list = []
+    pos = 0
+    for item in spec:
+        kind = item[0]
+        if kind == "bkv":
+            _, has_kv, idx = item
+            c = BatchKVCache([0])
+            if has_kv:
+                c.keys = mx.stop_gradient(arrays[pos])
+                c.values = mx.stop_gradient(arrays[pos + 1])
+                pos += 2
+            c.offset = mx.stop_gradient(arrays[pos])
+            c.left_padding = mx.stop_gradient(arrays[pos + 1])
+            c._idx = idx
+            pos += 2
+            out.append(c)
+        elif kind == "swa":
+            _, n_slots, window, mask = item
+            c = inkling_cache.ArraysCache(n_slots, window=window)
+            slots = []
+            for present in mask:
+                if present:
+                    slots.append(mx.stop_gradient(arrays[pos]))
+                    pos += 1
+                else:
+                    slots.append(None)
+            c.cache = slots
+            out.append(c)
+        else:
+            _, n_slots, mask = item
+            c = ArraysCache(n_slots)
+            slots = []
+            for present in mask:
+                if present:
+                    slots.append(mx.stop_gradient(arrays[pos]))
+                    pos += 1
+                else:
+                    slots.append(None)
+            c.cache = slots
+            out.append(c)
+    return out
+
+
+class CompiledInklingTailStep:
+    """Shape-bucketed mx.compile(value_and_grad) runner for Inkling aLoRA tail training."""
+
+    def __init__(
+        self,
+        model: Any,
+        option_ids: mx.array,
+        loss_fn: Any,
+        *,
+        prefix_bucket_step: int = 1024,
+        tail_bucket_step: int = 128,
+        swa_bucket_step: int = 256,
+    ):
+        self.inner = _unwrap_inkling(model)
+        self.option_ids = option_ids
+        self.loss_fn = loss_fn
+        self.prefix_bucket_step = int(prefix_bucket_step)
+        self.tail_bucket_step = int(tail_bucket_step)
+        self.swa_bucket_step = int(swa_bucket_step)
+        self._compiled: dict[tuple, Any] = {}
+
+    def _get_compiled(self, key: tuple, spec: tuple, batch_size: int):
+        fn = self._compiled.get(key)
+        if fn is not None:
+            return fn
+        inner = self.inner
+        option_ids = self.option_ids
+        loss_fn = self.loss_fn
+
+        def _forward_loss(lora_params, cache_arrays, tokens, target_pos, targets):
+            batch_cache = _unpack_batch_cache(spec, cache_arrays)
+            with differentiable_tail(), active_inkling_adapter(inner, lora_params):
+                h = inner.model(tokens, batch_cache, None, capture={})
+            final_h = h[mx.arange(batch_size), target_pos].astype(mx.float32)
+            rows = mx.stop_gradient(_lm_head_rows(inner.lm_head, option_ids).astype(mx.float32))
+            logits = final_h @ rows.T
+            bias = getattr(inner.lm_head, "bias", None)
+            if bias is not None:
+                logits = logits + mx.stop_gradient(bias[option_ids].astype(mx.float32))
+            softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
+            if softcap > 0.0:
+                logits = softcap * mx.tanh(logits / softcap)
+            return loss_fn(logits, targets)
+
+        fn = mx.compile(mx.value_and_grad(_forward_loss))
+        self._compiled[key] = fn
+        return fn
+
+    def __call__(
+        self,
+        lora_params: dict[int, dict[str, tuple[mx.array, mx.array]]],
+        prefix_caches: Sequence[list],
+        tail_token_lists: Sequence[Sequence[int]],
+        targets: Any,
+    ) -> tuple[mx.array, dict[int, dict[str, tuple[mx.array, mx.array]]]]:
+        if len(prefix_caches) != len(tail_token_lists) or not tail_token_lists:
+            raise ValueError("prefix_caches and tail_token_lists must have matching non-zero length")
+        batch_size = len(tail_token_lists)
+        lengths = [len(t) for t in tail_token_lists]
+        tail_bucket = _next_bucket(max(lengths), self.tail_bucket_step)
+        max_pref = max(
+            (int(e.offset) for c in prefix_caches for e in c if isinstance(e, KVCache)),
+            default=0,
+        )
+        prefix_bucket = _next_bucket(max_pref, self.prefix_bucket_step) if max_pref > 0 else None
+        max_swa = max(
+            (
+                int(e.cache[inkling_cache.KEYS].shape[2])
+                for c in prefix_caches
+                for e in c
+                if isinstance(e, inkling_cache.ArraysCache)
+                and e.cache[inkling_cache.KEYS] is not None
+            ),
+            default=0,
+        )
+        swa_bucket = _next_bucket(max_swa, self.swa_bucket_step) if max_swa > 0 else None
+
+        batch_cache = collate_inkling_caches(
+            prefix_caches,
+            stop_grad=True,
+            pad_prefix_to=prefix_bucket,
+            pad_swa_to=swa_bucket,
+        )
+        spec, cache_arrays = _pack_batch_cache(batch_cache)
+        padded = np.zeros((batch_size, tail_bucket), dtype=np.int32)
+        for row, toks in enumerate(tail_token_lists):
+            padded[row, : len(toks)] = toks
+        tokens = mx.array(padded)
+        target_pos = mx.array([n - 1 for n in lengths], dtype=mx.int32)
+
+        key = (batch_size, prefix_bucket, tail_bucket, swa_bucket, spec)
+        fn = self._get_compiled(key, spec, batch_size)
+        return fn(lora_params, cache_arrays, tokens, target_pos, targets)
