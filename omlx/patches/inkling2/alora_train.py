@@ -14,6 +14,7 @@ import numpy as np
 from mlx_lm.models.cache import ArraysCache, BatchKVCache, KVCache
 
 from ...cache.inkling_segments import (
+    CODEC_AFFINE4_G64,
     DEFAULT_SEGMENT_FRAME,
     InklingSegmentStore,
     _lm_head_rows,
@@ -65,6 +66,25 @@ def init_inkling_alora(
         params[idx] = layer_map
     mx.eval(params)
     return params
+
+
+def init_inkling_bridge_embeds(
+    model: Any,
+    num_tokens: int,
+    *,
+    seed: int = 0,
+    init_std: float = 0.02,
+    dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    """Initialize trainable post-diff bridge embeddings ``[num_tokens, hidden]``."""
+    if num_tokens <= 0:
+        raise ValueError("num_tokens must be positive")
+    inner = _unwrap_inkling(model)
+    hidden = int(getattr(inner.args, "text", inner.args).hidden_size)
+    mx.random.seed(seed)
+    embeds = (mx.random.normal((num_tokens, hidden)) * init_std).astype(dtype)
+    mx.eval(embeds)
+    return embeds
 
 
 def stop_gradient_cache(cache: list) -> list:
@@ -180,12 +200,21 @@ def collate_inkling_caches(
                 joined = _pad_swa_cache(joined, pad_swa_to)
         elif isinstance(first, ArraysCache):
             joined = ArraysCache(len(first.cache))
-            joined.cache = [
-                None
-                if all(e.cache[s] is None for e in entries)
-                else mx.concatenate([e.cache[s] for e in entries], axis=0)
-                for s in range(len(first.cache))
-            ]
+            slots = []
+            for s in range(len(first.cache)):
+                parts = [e.cache[s] for e in entries]
+                template = next((p for p in parts if p is not None), None)
+                if template is None:
+                    slots.append(None)
+                else:
+                    rows = [
+                        mx.zeros((1, *template.shape[1:]), dtype=template.dtype)
+                        if p is None
+                        else p
+                        for p in parts
+                    ]
+                    slots.append(mx.concatenate(rows, axis=0))
+            joined.cache = slots
         else:
             raise TypeError(f"Unsupported Inkling cache entry: {type(first)!r}")
         merged.append(joined)
@@ -207,13 +236,16 @@ class InklingSegmentPrefixLoader:
         *,
         frame: str = DEFAULT_SEGMENT_FRAME,
         trailing_tokens: int = 0,
+        separators: bool = False,
+        replay_tokens: int = 0,
+        codec: str | None = CODEC_AFFINE4_G64,
     ) -> tuple[list, int]:
         """Build/reuse 4-bit global NoPE segments for ``files`` and return ``(mounted_cache, prefix_tokens)``."""
         inner = _unwrap_inkling(model)
         seg_ids = []
         for path, content in files:
             seg, _ = self.store.build_segment(
-                inner, tokenizer, model_key, path, content, frame=frame
+                inner, tokenizer, model_key, path, content, frame=frame, codec=codec
             )
             seg_ids.append(seg.segment_id)
         cache, reprefill_ids, prefix_tokens, _ = self.store.assemble_cache(
@@ -223,10 +255,52 @@ class InklingSegmentPrefixLoader:
             seg_ids,
             frame=frame,
             trailing_tokens=trailing_tokens,
+            separators=separators,
+            replay_tokens=replay_tokens,
         )
         if reprefill_ids:
             _prefill_tokens(inner, reprefill_ids, cache)
         return cache, prefix_tokens
+
+
+def _pack_tail_tokens_for_bridge(
+    tail_token_lists: Sequence[Sequence[int]],
+    seq_len: int,
+    k_bridge: int,
+    insert_positions: Sequence[int] | None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    batch_size = len(tail_token_lists)
+    padded = np.zeros((batch_size, seq_len), dtype=np.int32)
+    insert_at = np.zeros((batch_size,), dtype=np.int32)
+    target_pos = np.zeros((batch_size,), dtype=np.int32)
+    for row, toks in enumerate(tail_token_lists):
+        n = len(toks)
+        ins = n if insert_positions is None else int(insert_positions[row])
+        if ins < 0 or ins > n:
+            raise ValueError(f"bridge_insert_positions[{row}]={ins} out of [0, {n}]")
+        if ins > 0:
+            padded[row, :ins] = toks[:ins]
+        if ins < n:
+            padded[row, ins + k_bridge : n + k_bridge] = toks[ins:]
+        insert_at[row] = ins
+        target_pos[row] = n + k_bridge - 1
+    return mx.array(padded), mx.array(insert_at), mx.array(target_pos)
+
+
+def _embed_with_bridge(
+    inner: Any,
+    tokens: mx.array,
+    bridge_embeds: mx.array,
+    insert_at: mx.array,
+) -> mx.array:
+    h_tok = mx.stop_gradient(inner.model.embed_norm(inner.model.embed(tokens)))
+    k_bridge = int(bridge_embeds.shape[0])
+    seq_len = int(tokens.shape[1])
+    pos_idx = mx.arange(seq_len, dtype=mx.int32)[None, :] - insert_at[:, None]
+    is_bridge = ((pos_idx >= 0) & (pos_idx < k_bridge))[:, :, None]
+    safe_idx = mx.clip(pos_idx, 0, k_bridge - 1)
+    b_norm = inner.model.embed_norm(bridge_embeds.astype(h_tok.dtype))
+    return mx.where(is_bridge, b_norm[safe_idx], h_tok)
 
 
 def batched_tail_option_logits(
@@ -240,21 +314,22 @@ def batched_tail_option_logits(
     pad_prefix_to: int | None = None,
     pad_tail_to: int | None = None,
     pad_swa_to: int | None = None,
+    bridge_embeds: mx.array | None = None,
+    bridge_insert_positions: Sequence[int] | None = None,
 ) -> mx.array:
     """Run one micro-batched B >= 1 right-padded tail forward over frozen 4-bit Inkling caches."""
     if len(prefix_caches) != len(tail_token_lists) or not tail_token_lists:
         raise ValueError("prefix_caches and tail_token_lists must have matching non-zero length")
     inner = _unwrap_inkling(model)
     batch_size = len(tail_token_lists)
+    k_bridge = int(bridge_embeds.shape[0]) if bridge_embeds is not None else 0
     lengths = [len(t) for t in tail_token_lists]
-    max_len = max(lengths)
+    max_len = max(lengths) + k_bridge
     if pad_tail_to is not None and pad_tail_to > max_len:
         max_len = pad_tail_to
-    padded = np.zeros((batch_size, max_len), dtype=np.int32)
-    for row, toks in enumerate(tail_token_lists):
-        padded[row, : len(toks)] = toks
-    tokens = mx.array(padded)
-    target_pos = mx.array([n - 1 for n in lengths], dtype=mx.int32)
+    tokens, insert_at, target_pos = _pack_tail_tokens_for_bridge(
+        tail_token_lists, max_len, k_bridge, bridge_insert_positions
+    )
 
     batch_cache = collate_inkling_caches(
         prefix_caches,
@@ -264,10 +339,18 @@ def batched_tail_option_logits(
     )
     if differentiable:
         with differentiable_tail(), active_inkling_adapter(inner, lora_params):
-            h = inner.model(tokens, batch_cache, None, capture={})
+            if bridge_embeds is not None:
+                h_in = _embed_with_bridge(inner, tokens, bridge_embeds, insert_at)
+                h = inner.model(None, batch_cache, h_in, capture={})
+            else:
+                h = inner.model(tokens, batch_cache, None, capture={})
     else:
         with active_inkling_adapter(inner, lora_params):
-            h = inner.model(tokens, batch_cache, None, capture={})
+            if bridge_embeds is not None:
+                h_in = _embed_with_bridge(inner, tokens, bridge_embeds, insert_at)
+                h = inner.model(None, batch_cache, h_in, capture={})
+            else:
+                h = inner.model(tokens, batch_cache, None, capture={})
 
     final_h = h[mx.arange(batch_size), target_pos].astype(mx.float32)
     rows = mx.stop_gradient(_lm_head_rows(inner.lm_head, option_ids).astype(mx.float32))
@@ -433,7 +516,7 @@ class CompiledInklingTailStep:
         self.swa_bucket_step = int(swa_bucket_step)
         self._compiled: dict[tuple, Any] = {}
 
-    def _get_compiled(self, key: tuple, spec: tuple, batch_size: int):
+    def _get_compiled(self, key: tuple, spec: tuple, batch_size: int, has_bridge: bool):
         fn = self._compiled.get(key)
         if fn is not None:
             return fn
@@ -441,22 +524,53 @@ class CompiledInklingTailStep:
         option_ids = self.option_ids
         loss_fn = self.loss_fn
 
-        def _forward_loss(lora_params, cache_arrays, tokens, target_pos, targets):
-            batch_cache = _unpack_batch_cache(spec, cache_arrays)
-            with differentiable_tail(), active_inkling_adapter(inner, lora_params):
-                h = inner.model(tokens, batch_cache, None, capture={})
-            final_h = h[mx.arange(batch_size), target_pos].astype(mx.float32)
-            rows = mx.stop_gradient(_lm_head_rows(inner.lm_head, option_ids).astype(mx.float32))
-            logits = final_h @ rows.T
-            bias = getattr(inner.lm_head, "bias", None)
-            if bias is not None:
-                logits = logits + mx.stop_gradient(bias[option_ids].astype(mx.float32))
-            softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
-            if softcap > 0.0:
-                logits = softcap * mx.tanh(logits / softcap)
-            return loss_fn(logits, targets)
+        if has_bridge:
+            def _forward_loss(
+                lora_params,
+                bridge_embeds,
+                cache_arrays,
+                tokens,
+                insert_at,
+                target_pos,
+                targets,
+            ):
+                batch_cache = _unpack_batch_cache(spec, cache_arrays)
+                h_in = _embed_with_bridge(inner, tokens, bridge_embeds, insert_at)
+                with differentiable_tail(), active_inkling_adapter(inner, lora_params):
+                    h = inner.model(None, batch_cache, h_in, capture={})
+                final_h = h[mx.arange(batch_size), target_pos].astype(mx.float32)
+                rows = mx.stop_gradient(
+                    _lm_head_rows(inner.lm_head, option_ids).astype(mx.float32)
+                )
+                logits = final_h @ rows.T
+                bias = getattr(inner.lm_head, "bias", None)
+                if bias is not None:
+                    logits = logits + mx.stop_gradient(bias[option_ids].astype(mx.float32))
+                softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
+                if softcap > 0.0:
+                    logits = softcap * mx.tanh(logits / softcap)
+                return loss_fn(logits, targets)
 
-        fn = mx.compile(mx.value_and_grad(_forward_loss))
+            fn = mx.compile(mx.value_and_grad(_forward_loss, argnums=(0, 1)))
+        else:
+            def _forward_loss(lora_params, cache_arrays, tokens, target_pos, targets):
+                batch_cache = _unpack_batch_cache(spec, cache_arrays)
+                with differentiable_tail(), active_inkling_adapter(inner, lora_params):
+                    h = inner.model(tokens, batch_cache, None, capture={})
+                final_h = h[mx.arange(batch_size), target_pos].astype(mx.float32)
+                rows = mx.stop_gradient(
+                    _lm_head_rows(inner.lm_head, option_ids).astype(mx.float32)
+                )
+                logits = final_h @ rows.T
+                bias = getattr(inner.lm_head, "bias", None)
+                if bias is not None:
+                    logits = logits + mx.stop_gradient(bias[option_ids].astype(mx.float32))
+                softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
+                if softcap > 0.0:
+                    logits = softcap * mx.tanh(logits / softcap)
+                return loss_fn(logits, targets)
+
+            fn = mx.compile(mx.value_and_grad(_forward_loss))
         self._compiled[key] = fn
         return fn
 
@@ -466,12 +580,18 @@ class CompiledInklingTailStep:
         prefix_caches: Sequence[list],
         tail_token_lists: Sequence[Sequence[int]],
         targets: Any,
-    ) -> tuple[mx.array, dict[int, dict[str, tuple[mx.array, mx.array]]]]:
+        *,
+        bridge_embeds: mx.array | None = None,
+        bridge_insert_positions: Sequence[int] | None = None,
+    ):
         if len(prefix_caches) != len(tail_token_lists) or not tail_token_lists:
             raise ValueError("prefix_caches and tail_token_lists must have matching non-zero length")
         batch_size = len(tail_token_lists)
+        k_bridge = int(bridge_embeds.shape[0]) if bridge_embeds is not None else 0
+        if bridge_embeds is not None and (bridge_embeds.ndim != 2 or k_bridge <= 0):
+            raise ValueError("bridge_embeds must have shape [K_bridge, hidden] with K_bridge > 0")
         lengths = [len(t) for t in tail_token_lists]
-        tail_bucket = _next_bucket(max(lengths), self.tail_bucket_step)
+        tail_bucket = _next_bucket(max(lengths) + k_bridge, self.tail_bucket_step)
         max_pref = max(
             (int(e.offset) for c in prefix_caches for e in c if isinstance(e, KVCache)),
             default=0,
@@ -496,12 +616,12 @@ class CompiledInklingTailStep:
             pad_swa_to=swa_bucket,
         )
         spec, cache_arrays = _pack_batch_cache(batch_cache)
-        padded = np.zeros((batch_size, tail_bucket), dtype=np.int32)
-        for row, toks in enumerate(tail_token_lists):
-            padded[row, : len(toks)] = toks
-        tokens = mx.array(padded)
-        target_pos = mx.array([n - 1 for n in lengths], dtype=mx.int32)
+        tokens, insert_at, target_pos = _pack_tail_tokens_for_bridge(
+            tail_token_lists, tail_bucket, k_bridge, bridge_insert_positions
+        )
 
-        key = (batch_size, prefix_bucket, tail_bucket, swa_bucket, spec)
-        fn = self._get_compiled(key, spec, batch_size)
+        key = (batch_size, prefix_bucket, tail_bucket, swa_bucket, k_bridge, spec)
+        fn = self._get_compiled(key, spec, batch_size, has_bridge=k_bridge > 0)
+        if k_bridge > 0:
+            return fn(lora_params, bridge_embeds, cache_arrays, tokens, insert_at, target_pos, targets)
         return fn(lora_params, cache_arrays, tokens, target_pos, targets)

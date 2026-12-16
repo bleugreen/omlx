@@ -40,7 +40,7 @@ from ..patches.inkling2.processing import Inkling2ImageProcessor
 DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
 CODEC_AFFINE4_G64 = "affine4_g64"
 CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
-DEFAULT_SEGMENT_CODEC = CODEC_KIVI2_G64_SINK16
+DEFAULT_SEGMENT_CODEC = CODEC_AFFINE4_G64
 _SUPPORTED_CODECS = frozenset({CODEC_AFFINE4_G64, CODEC_KIVI2_G64_SINK16})
 _PREFILL_STEP = 2048
 _QUANT_BITS = 4
@@ -1071,6 +1071,8 @@ class InklingSegmentStore:
         *,
         frame: str = DEFAULT_SEGMENT_FRAME,
         trailing_tokens: int = 0,
+        separators: bool = False,
+        replay_tokens: int = 0,
     ) -> tuple[list, list[int], int, int]:
         """Stitch segments into an Inkling 2 cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
         if not segment_ids:
@@ -1093,6 +1095,57 @@ class InklingSegmentStore:
         window = _sliding_window_size(inner)
         last_seg = segments[-1]
         multi = len(segments) > 1
+
+        if not separators:
+            use_tail = not multi and last_seg.tail is not None and replay_tokens <= 0
+            trim = (
+                0
+                if use_tail
+                else min(max(0, int(replay_tokens)), last_seg.tokens, len(last_seg.tail_ids))
+            )
+            cache = clone_inkling_cache(sink_cache)
+            to_eval: list[mx.array] = []
+            reused_seg_tokens = 0
+            for kv_idx in global_indices:
+                k_parts = [sink_cache[kv_idx].keys[..., :sink_len, :]]
+                v_parts = [sink_cache[kv_idx].values[..., :sink_len, :]]
+                total_len = sink_len
+                for idx, seg in enumerate(segments):
+                    qk, qv = seg.global_kv[kv_idx]
+                    kp, vp = _unpack_kv(qk, qv, seg.tokens, seg.codec)
+                    if idx == len(segments) - 1 and trim > 0:
+                        kp = kp[..., :-trim, :]
+                        vp = vp[..., :-trim, :]
+                    if int(kp.shape[-2]) > 0:
+                        k_parts.append(kp)
+                        v_parts.append(vp)
+                        total_len += int(kp.shape[-2])
+                k_cat = mx.concatenate(k_parts, axis=-2) if len(k_parts) > 1 else k_parts[0]
+                v_cat = mx.concatenate(v_parts, axis=-2) if len(v_parts) > 1 else v_parts[0]
+                cache[kv_idx].keys = k_cat
+                cache[kv_idx].values = v_cat
+                cache[kv_idx].offset = total_len
+                to_eval.extend((k_cat, v_cat))
+            reused_seg_tokens = sum(seg.tokens for seg in segments) - trim
+            if use_tail and last_seg.tail is not None:
+                for idx, entry in enumerate(cache):
+                    if idx in global_set:
+                        continue
+                    kind, meta, snap = last_seg.tail[idx]
+                    if kind == "sliding":
+                        c = inkling_cache.ArraysCache(len(snap), window=meta)
+                        c.cache = list(snap)
+                        cache[idx] = c
+                    else:
+                        entry.cache = list(snap)
+            elif reused_seg_tokens > 0:
+                _reset_conv_states(cache, global_set)
+            mx.eval(to_eval)
+            inner.restore_cache(cache)
+            reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
+            reused_tokens = sink_len + reused_seg_tokens
+            total_tokens = reused_tokens + len(reprefill_ids)
+            return cache, reprefill_ids, total_tokens, reused_tokens
 
         if not multi:
             use_tail = last_seg.tail is not None
@@ -1132,9 +1185,8 @@ class InklingSegmentStore:
             total_tokens = sink_len + last_seg.tokens
             return cache, reprefill_ids, total_tokens, mounted
 
-        # Invariant: multi-file mounts prefill short BF16 KVLink separators
-        # between frozen 4-bit segments so boundary tokens attend causally
-        # across preceding files and preserve file attribution.
+        # Invariant: multi-file mounts with separators=True prefill short BF16 KVLink
+        # separators between frozen segments so boundary tokens attend causally.
         cache = clone_inkling_cache(sink_cache)
         reused_tokens = sink_len
         total_tokens = sink_len
@@ -1178,13 +1230,15 @@ class InklingSegmentStore:
         adapters: dict[str | None, ResidentInklingAdapter | None] | None = None,
         question_adapters: list[str | None] | None = None,
         frame: str = DEFAULT_SEGMENT_FRAME,
+        separators: bool = False,
+        replay_tokens: int = 0,
     ) -> dict[str, Any]:
         """Score typed decision questions over stitched segments with optional images and suffix aLoRA."""
         inner = _unwrap_inkling(model)
         tail_ids, tail_embeds = _build_tail_inputs(
             inner, tokenizer, trailing_text, images, max_image_side=max_image_side
         )
-        # Invariant: mounted segments, KVLink separators, and sliding-window
+        # Invariant: mounted segments, optional separators, and sliding-window
         # reprefill always run under unadapted base weights W_0 (delta_W = 0).
         if segment_ids:
             mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
@@ -1195,6 +1249,8 @@ class InklingSegmentStore:
                     segment_ids,
                     frame=frame,
                     trailing_tokens=len(tail_ids),
+                    separators=separators,
+                    replay_tokens=replay_tokens,
                 )
             )
             if reprefill_ids:

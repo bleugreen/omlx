@@ -43,9 +43,12 @@ from omlx.engine.batched import BatchedEngine  # noqa: E402
 from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
 from omlx.patches.inkling2.alora_train import (  # noqa: E402
+    CompiledInklingTailStep,
+    batched_tail_option_logits,
     collate_inkling_caches,
     export_inkling_peft_adapter,
     init_inkling_alora,
+    init_inkling_bridge_embeds,
 )
 from omlx.patches.inkling2 import differentiable_tail  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, Inkling2TextModel, TextArgs  # noqa: E402
@@ -195,12 +198,13 @@ def test_segment_stitch_assembly_and_batched_decisions():
         store.assemble_cache(model, tok, "inkling-test", [s1.segment_id, "deadbeef"])
     assert exc.value.missing == ["deadbeef"]
 
+    # Default one-pass zero-separator mount with replay_tokens=0 mounts all segment KVs directly.
     cache_notail, reprefill, total_tok, reused_tok = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2.segment_id]
     )
-    assert len(reprefill) > 0
-    assert reused_tok > 0 and total_tok > reused_tok
-    assert cache_notail[0].offset == total_tok - len(reprefill)
+    assert reprefill == []
+    assert reused_tok == total_tok and total_tok > 0
+    assert cache_notail[0].offset == total_tok
     assert all(slot is None for slot in cache_notail[1].cache)
     assert all(
         slot is None
@@ -209,20 +213,33 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert cache_notail[2].cache[inkling_cache.KEYS] is not None
     assert cache_notail[2].cache[inkling_cache.VALUES] is not None
 
-    # Single-file mount with keep_tail=True skips re-prefill; trailing_tokens reduces trim.
+    # One-pass mount with explicit replay_tokens trims and returns exact replay ids.
+    cache_rep, reprefill_rep, total_rep, reused_rep = store.assemble_cache(
+        model, tok, "inkling-test", [s1.segment_id, s2.segment_id], replay_tokens=4
+    )
+    assert len(reprefill_rep) == 4
+    assert cache_rep[0].offset == total_rep - 4 == reused_rep
+
+    # Single-file mount with keep_tail=True skips re-prefill.
     cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1 = store.assemble_cache(
         model, tok, "inkling-test", [s2_tail.segment_id]
     )
     assert reprefill_tail1 == []
     assert cache_tail1[0].offset == total_tok_tail1 == reused_tail1
 
+    # Opt-in legacy serial-separator path still preserves KVLink separators and trailing_tokens trim.
     _, reprefill_trimmed, _, _ = store.assemble_cache(
-        model, tok, "inkling-test", [s1.segment_id], trailing_tokens=model.window
+        model,
+        tok,
+        "inkling-test",
+        [s1.segment_id],
+        trailing_tokens=model.window,
+        separators=True,
     )
     assert reprefill_trimmed == []
 
     cache_tail2, reprefill_tail2, total_tok_tail2, reused_tail2 = store.assemble_cache(
-        model, tok, "inkling-test", [s1.segment_id, s2_tail.segment_id]
+        model, tok, "inkling-test", [s1.segment_id, s2_tail.segment_id], separators=True
     )
     assert len(reprefill_tail2) > 0
     assert cache_tail2[0].offset == total_tok_tail2 - len(reprefill_tail2)
@@ -988,7 +1005,18 @@ def test_inkling_segment_codec_versioning_and_kivi2_roundtrip(tmp_path):
     tok = _TinyInklingTokenizer()
     body = "pub fn compute(x: u64) -> u64 { x.wrapping_mul(31) + 7 }\n" * 6
 
-    store_k2 = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    store_a4 = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg_a4, built_a4 = store_a4.build_segment(
+        model, tok, "inkling-test", "src/math.rs", body, keep_tail=False
+    )
+    assert built_a4 is True
+    assert seg_a4.codec == CODEC_AFFINE4_G64
+
+    # Explicit 2-bit KIVI codec produces a distinct segment_id (zero collision)
+    # and uses fewer KV bytes than the default affine4_g64 codec.
+    store_k2 = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024, disk_dir=tmp_path, codec=CODEC_KIVI2_G64_SINK16
+    )
     seg_k2, built_k2 = store_k2.build_segment(
         model, tok, "inkling-test", "src/math.rs", body, keep_tail=False
     )
@@ -997,16 +1025,6 @@ def test_inkling_segment_codec_versioning_and_kivi2_roundtrip(tmp_path):
     meta_k2 = json.loads((tmp_path / f"{seg_k2.segment_id}.json").read_text(encoding="utf-8"))
     assert meta_k2["codec"] == CODEC_KIVI2_G64_SINK16
     assert meta_k2["codec_version"] == 2
-
-    # Same content under legacy 4-bit codec produces a distinct segment_id (zero collision)
-    # and kivi2 uses fewer KV bytes than affine4.
-    store_a4 = InklingSegmentStore(
-        max_bytes=16 * 1024 * 1024, disk_dir=tmp_path, codec=CODEC_AFFINE4_G64
-    )
-    seg_a4, built_a4 = store_a4.build_segment(
-        model, tok, "inkling-test", "src/math.rs", body, keep_tail=False
-    )
-    assert built_a4 is True
     assert seg_a4.segment_id != seg_k2.segment_id
     assert seg_k2.kv_bytes < seg_a4.kv_bytes
 
@@ -1081,3 +1099,130 @@ def test_base_model_plain_text_fallback_without_chat_template():
         [PredicateQuestion(type="predicate", name="ok", instructions="Compiles?")],
     )
     assert res["answers"][0]["type"] == "predicate"
+
+
+def test_alora_train_mixed_none_conv_and_bridge_embeds():
+    mx.random.seed(31)
+    text_args = TextArgs(
+        hidden_size=32,
+        num_hidden_layers=2,
+        vocab_size=64,
+        unpadded_vocab_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=16,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=8,
+        local_layer_ids=[0],
+        sconv_kernel_size=2,
+        n_layers_per_attn_res_block=2,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        intermediate_size=16,
+        expert_formats=["nvfp4", "nvfp4"],
+    )
+    body = Inkling2TextModel(text_args)
+    lm_head = nn.Linear(32, 64, bias=False)
+    wrapper = SimpleNamespace(
+        args=SimpleNamespace(text=text_args),
+        model=body,
+        layers=body.layers,
+        lm_head=lm_head,
+        _softcap=30.0,
+    )
+    mx.eval(body.parameters(), lm_head.parameters())
+
+    # 1. Mixed None / non-None conv states on global ArraysCache zero-fill without crashing.
+    def _make_cache(prefix_len: int, with_conv: bool) -> list:
+        swa = inkling_cache.ArraysCache(window=8)
+        swa.cache[inkling_cache.KEYS] = mx.ones((1, 1, min(prefix_len, 4), 16), dtype=mx.bfloat16)
+        swa.cache[inkling_cache.VALUES] = mx.ones((1, 1, min(prefix_len, 4), 16), dtype=mx.bfloat16)
+        kv = KVCache()
+        kv.update_and_fetch(
+            mx.ones((1, 1, prefix_len, 16), dtype=mx.bfloat16),
+            mx.ones((1, 1, prefix_len, 16), dtype=mx.bfloat16),
+        )
+        conv = ArraysCache(4)
+        if with_conv:
+            conv.cache[0] = mx.ones((1, 1, 16), dtype=mx.bfloat16)
+        return [swa, kv, conv]
+
+    c_zero = _make_cache(4, with_conv=False)
+    c_live = _make_cache(6, with_conv=True)
+    collated = collate_inkling_caches([c_zero, c_live], stop_grad=True)
+    assert collated[2].cache[0].shape == (2, 1, 16)
+    assert float(mx.max(mx.abs(collated[2].cache[0][0])).item()) == 0.0
+    assert float(mx.min(collated[2].cache[0][1]).item()) == 1.0
+
+    # 2. CompiledInklingTailStep differentiates both lora_params and bridge_embeds
+    #    and matches batched_tail_option_logits on both post-tail and mid-tail insertion.
+    lora_params = init_inkling_alora(wrapper, global_rank=2, swa_rank=2, seed=7)
+    for idx in lora_params:
+        for name, (a, b) in lora_params[idx].items():
+            lora_params[idx][name] = (a, mx.full(b.shape, 0.05, dtype=b.dtype))
+    bridge = init_inkling_bridge_embeds(wrapper, num_tokens=4, seed=11)
+    mx.eval(lora_params, bridge)
+
+    option_ids = mx.array([5, 6], dtype=mx.int32)
+    targets = mx.array([0, 1], dtype=mx.int32)
+    tails = [[1, 2, 3, 4, 5], [7, 8, 9, 10, 11, 12, 13]]
+
+    def _xent(logits, y):
+        lse = mx.logsumexp(logits, axis=-1)
+        return mx.mean(lse - logits[mx.arange(logits.shape[0]), y])
+
+    step = CompiledInklingTailStep(
+        wrapper, option_ids, _xent, prefix_bucket_step=8, tail_bucket_step=8, swa_bucket_step=8
+    )
+
+    for insert_pos in (None, [3, 5]):
+        loss, (lora_grads, bridge_grads) = step(
+            lora_params,
+            [c_zero, c_live],
+            tails,
+            targets,
+            bridge_embeds=bridge,
+            bridge_insert_positions=insert_pos,
+        )
+        mx.eval(loss, lora_grads, bridge_grads)
+        assert np.isfinite(float(loss.item()))
+        assert bridge_grads.shape == (4, 32)
+        assert not bool(mx.any(mx.isnan(bridge_grads)).item())
+        assert float(mx.max(mx.abs(bridge_grads)).item()) > 0.0
+        for layer_g in lora_grads.values():
+            for ga, gb in layer_g.values():
+                assert float(mx.max(mx.abs(ga)).item()) > 0.0
+                assert float(mx.max(mx.abs(gb)).item()) > 0.0
+
+        ref_logits_padded = batched_tail_option_logits(
+            wrapper,
+            [c_zero, c_live],
+            tails,
+            option_ids,
+            lora_params,
+            differentiable=True,
+            pad_prefix_to=8,
+            pad_tail_to=16,
+            pad_swa_to=8,
+            bridge_embeds=bridge,
+            bridge_insert_positions=insert_pos,
+        )
+        ref_loss_padded = _xent(ref_logits_padded, targets)
+        ref_logits = batched_tail_option_logits(
+            wrapper,
+            [c_zero, c_live],
+            tails,
+            option_ids,
+            lora_params,
+            differentiable=True,
+            bridge_embeds=bridge,
+            bridge_insert_positions=insert_pos,
+        )
+        ref_loss = _xent(ref_logits, targets)
+        mx.eval(ref_loss_padded, ref_loss)
+        assert abs(float(loss.item()) - float(ref_loss_padded.item())) < 1e-5
+        assert abs(float(loss.item()) - float(ref_loss.item())) < 1e-3
