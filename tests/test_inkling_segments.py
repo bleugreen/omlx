@@ -27,7 +27,9 @@ from omlx.api.decisions_models import (  # noqa: E402
 from omlx.cache.inkling_segments import (  # noqa: E402
     InklingAdapterRegistry,
     CODEC_AFFINE4_G64,
+    CODEC_CHAINLOOP_K322_V2,
     CODEC_KIVI2_G64_SINK16,
+    CODEC_RHT_LM_K3V2,
     InklingSegmentStore,
     SegmentMissingError,
     _chat_tail_ids,
@@ -38,12 +40,14 @@ from omlx.cache.inkling_segments import (  # noqa: E402
     active_inkling_adapter,
     is_inkling_model,
 )
+from omlx.cache.inkling_rht_codec import loop_chain_parents  # noqa: E402
 from omlx.engine.base import BaseEngine  # noqa: E402
 from omlx.engine.batched import BatchedEngine  # noqa: E402
 from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
 from omlx.patches.inkling2.alora_train import (  # noqa: E402
     CompiledInklingTailStep,
+    InklingSegmentPrefixLoader,
     batched_tail_option_logits,
     collate_inkling_caches,
     export_inkling_peft_adapter,
@@ -1226,3 +1230,134 @@ def test_alora_train_mixed_none_conv_and_bridge_embeds():
         mx.eval(ref_loss_padded, ref_loss)
         assert abs(float(loss.item()) - float(ref_loss_padded.item())) < 1e-5
         assert abs(float(loss.item()) - float(ref_loss.item())) < 1e-3
+
+
+def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
+    mx.random.seed(41)
+    # Looped Inkling2 model with real head_dim=128 to exercise the fused Metal
+    # fwht128_simd unpack+sink kernel and 3-pass cross-loop Key chaining.
+    text_args = TextArgs(
+        hidden_size=128,
+        num_hidden_layers=6,
+        vocab_size=128,
+        unpadded_vocab_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=128,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=8,
+        local_layer_ids=[0, 2, 4],
+        sconv_kernel_size=2,
+        n_layers_per_attn_res_block=2,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        intermediate_size=64,
+        expert_formats=["nvfp4"] * 6,
+        loop_config={"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": 8},
+    )
+    body = Inkling2TextModel(text_args)
+    lm_head = nn.Linear(128, 128, bias=False)
+    mx.eval(body.parameters(), lm_head.parameters())
+
+    class _LoopedWrapper:
+        def __init__(self):
+            self.args = SimpleNamespace(text=text_args)
+            self.model = body
+            self.layers = body.layers
+            self.lm_head = lm_head
+            self._softcap = 30.0
+
+        def make_cache(self):
+            cache = []
+            for kv_idx, _ in body.cache_layout():
+                if kv_idx is None:
+                    cache.append(inkling_cache.ArraysCache(window=8))
+                else:
+                    cache.append(KVCache())
+                    cache.append(ArraysCache(4))
+            return cache
+
+        def restore_cache(self, cache):
+            return cache
+
+        def __call__(self, inputs, cache=None):
+            h = body(inputs, cache, None, capture={})
+            return lm_head(h)
+
+    model = _LoopedWrapper()
+    tok = _TinyInklingTokenizer()
+    global_indices = [kv for kv, _ in body.cache_layout() if kv is not None]
+    parents = loop_chain_parents(model, global_indices)
+    # Physical global layer 3 runs 3 passes -> 2 chained child visits!
+    assert len(parents) == 2
+
+    f1 = ("a.rs", "pub fn alpha(x: u32) -> u32 { x + 1 }\n" * 3)
+    f2 = ("b.rs", "pub fn beta(y: u32) -> u32 { y * 2 }\n" * 3)
+
+    store_a4 = InklingSegmentStore(max_bytes=32 * 1024 * 1024, disk_dir=tmp_path, codec=CODEC_AFFINE4_G64)
+    store_rht = InklingSegmentStore(max_bytes=32 * 1024 * 1024, disk_dir=tmp_path, codec=CODEC_RHT_LM_K3V2)
+    store_ch = InklingSegmentStore(max_bytes=32 * 1024 * 1024, disk_dir=tmp_path, codec=CODEC_CHAINLOOP_K322_V2)
+
+    s1_a4, _ = store_a4.build_segment(model, tok, "inkling-loop", *f1)
+    s1_rht, _ = store_rht.build_segment(model, tok, "inkling-loop", *f1)
+    s2_rht, _ = store_rht.build_segment(model, tok, "inkling-loop", *f2)
+    s1_ch, _ = store_ch.build_segment(model, tok, "inkling-loop", *f1)
+    s2_ch, _ = store_ch.build_segment(model, tok, "inkling-loop", *f2)
+
+    assert len({s1_a4.segment_id, s1_rht.segment_id, s1_ch.segment_id}) == 3
+    assert s1_ch.kv_bytes < s1_rht.kv_bytes < s1_a4.kv_bytes
+
+    # Disk reload preserves both versioned codecs and exact part layouts.
+    reloaded = InklingSegmentStore(max_bytes=32 * 1024 * 1024, disk_dir=tmp_path)
+    assert reloaded.get(s1_rht.segment_id).codec == CODEC_RHT_LM_K3V2
+    assert reloaded.get(s1_ch.segment_id).codec == CODEC_CHAINLOOP_K322_V2
+    meta_rht = json.loads((tmp_path / f"{s1_rht.segment_id}.json").read_text(encoding="utf-8"))
+    meta_ch = json.loads((tmp_path / f"{s1_ch.segment_id}.json").read_text(encoding="utf-8"))
+    assert meta_rht["codec_version"] == 3
+    assert meta_ch["codec_version"] == 4
+
+    # Fast fused Metal zero-sep mount (replay=0 and replay=4), mixed-codec mount, and separators=True.
+    sink_len, sink_cache = reloaded._get_or_build_sink(model, tok, "inkling-loop", "inkling-file-v1")
+    for sids in ([s1_rht.segment_id, s2_rht.segment_id], [s1_ch.segment_id, s2_ch.segment_id]):
+        c0, rep0, tot0, reused0 = reloaded.assemble_cache(model, tok, "inkling-loop", sids)
+        assert rep0 == [] and tot0 == reused0 == sink_len + s1_rht.tokens + s2_rht.tokens
+        assert c0[global_indices[0]].keys.shape == (1, 1, tot0, 128)
+        assert mx.array_equal(c0[global_indices[0]].keys[:, :, :sink_len, :], sink_cache[global_indices[0]].keys[:, :, :sink_len, :]).item()
+
+        c4, rep4, tot4, reused4 = reloaded.assemble_cache(model, tok, "inkling-loop", sids, replay_tokens=4)
+        assert len(rep4) == 4 and reused4 == tot4 - 4
+
+        cs, reps, _, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, separators=True)
+        assert len(reps) > 0 and cs[global_indices[0]].offset > sink_len
+
+    # Mixed-codec mount (affine4 + rht_lm_k3v2) falls back cleanly.
+    c_mix, rep_mix, tot_mix, _ = reloaded.assemble_cache(
+        model, tok, "inkling-loop", [s1_a4.segment_id, s2_rht.segment_id]
+    )
+    assert rep_mix == [] and c_mix[global_indices[0]].offset == tot_mix
+
+    # InklingSegmentPrefixLoader + CompiledInklingTailStep work directly over chainloop_k322_v2.
+    loader = InklingSegmentPrefixLoader(store_ch)
+    pref_cache, pref_toks = loader.prepare_prefix(model, tok, "inkling-loop", [f1, f2])
+    assert pref_toks == sink_len + s1_ch.tokens + s2_ch.tokens
+    lora_params = init_inkling_alora(model, global_rank=2, swa_rank=2, seed=3)
+    for idx in lora_params:
+        for name, (a, b) in lora_params[idx].items():
+            lora_params[idx][name] = (a, mx.full(b.shape, 0.05, dtype=b.dtype))
+    option_ids = mx.array([5, 6], dtype=mx.int32)
+    step = CompiledInklingTailStep(
+        model,
+        option_ids,
+        lambda lg, y: mx.mean(mx.logsumexp(lg, axis=-1) - lg[mx.arange(lg.shape[0]), y]),
+        prefix_bucket_step=16,
+        tail_bucket_step=8,
+        swa_bucket_step=8,
+    )
+    loss, grads = step(lora_params, [pref_cache], [[1, 2, 3, 4]], mx.array([0], dtype=mx.int32))
+    mx.eval(loss, grads)
+    assert np.isfinite(float(loss.item()))
+    assert all(float(mx.max(mx.abs(gb)).item()) > 0.0 for lg in grads.values() for _, gb in lg.values())

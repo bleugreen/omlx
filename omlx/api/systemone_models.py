@@ -72,3 +72,4 @@ class SegmentCreateRequest(BaseModel):
     path: str = ""
     frame: str = "inkling-file-v1"
     keep_tail: bool = False
+    codec: str | None = None

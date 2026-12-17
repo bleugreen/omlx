@@ -36,12 +36,34 @@ from ..lora_adapters import (
 from ..models.openjev import compose_groups
 from ..patches.inkling2 import cache as inkling_cache
 from ..patches.inkling2.processing import Inkling2ImageProcessor
+from .inkling_rht_codec import (
+    CODEC_CHAINLOOP_K322_V2,
+    CODEC_RHT_LM_K3V2,
+    RHT_CODECS,
+    loop_chain_parents,
+    mount_rht_segments,
+    pack_global_kv_rht,
+    unpack_segment_rht,
+)
 
 DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
 CODEC_AFFINE4_G64 = "affine4_g64"
 CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
 DEFAULT_SEGMENT_CODEC = CODEC_AFFINE4_G64
-_SUPPORTED_CODECS = frozenset({CODEC_AFFINE4_G64, CODEC_KIVI2_G64_SINK16})
+_SUPPORTED_CODECS = frozenset(
+    {
+        CODEC_AFFINE4_G64,
+        CODEC_KIVI2_G64_SINK16,
+        CODEC_RHT_LM_K3V2,
+        CODEC_CHAINLOOP_K322_V2,
+    }
+)
+_CODEC_VERSIONS = {
+    CODEC_AFFINE4_G64: 1,
+    CODEC_KIVI2_G64_SINK16: 2,
+    CODEC_RHT_LM_K3V2: 3,
+    CODEC_CHAINLOOP_K322_V2: 4,
+}
 _PREFILL_STEP = 2048
 _QUANT_BITS = 4
 _QUANT_GROUP_SIZE = 64
@@ -195,12 +217,30 @@ def _append_global_kv(
     if mount_len <= 0:
         return 0
     to_eval: list[mx.array] = []
+    unpacked_rht = (
+        unpack_segment_rht(
+            seg,
+            global_indices,
+            loop_chain_parents(inner, global_indices),
+            trim=trim,
+            out_dtype=(
+                cache[global_indices[0]].keys.dtype
+                if cache[global_indices[0]].keys is not None
+                else mx.bfloat16
+            ),
+        )
+        if seg.codec in RHT_CODECS
+        else None
+    )
     for kv_idx in global_indices:
-        qk, qv = seg.global_kv[kv_idx]
-        k_part, v_part = _unpack_kv(qk, qv, seg.tokens, seg.codec)
-        if trim > 0:
-            k_part = k_part[..., :-trim, :]
-            v_part = v_part[..., :-trim, :]
+        if unpacked_rht is not None:
+            k_part, v_part = unpacked_rht[kv_idx]
+        else:
+            qk, qv = seg.global_kv[kv_idx]
+            k_part, v_part = _unpack_kv(qk, qv, seg.tokens, seg.codec)
+            if trim > 0:
+                k_part = k_part[..., :-trim, :]
+                v_part = v_part[..., :-trim, :]
         c = cache[kv_idx]
         if c.keys is None or c.offset == 0:
             k, v = k_part, v_part
@@ -861,9 +901,11 @@ class InklingSegmentStore:
             "path": seg.path,
             "tokens": seg.tokens,
             "codec": seg.codec,
-            "codec_version": 2 if seg.codec == CODEC_KIVI2_G64_SINK16 else 1,
+            "codec_version": _CODEC_VERSIONS[seg.codec],
             "kv_indices": sorted(seg.global_kv),
             "quant_parts": len(next(iter(seg.global_kv.values()))[0]),
+            "k_parts": {str(idx): len(qk) for idx, (qk, _) in seg.global_kv.items()},
+            "v_parts": {str(idx): len(qv) for idx, (_, qv) in seg.global_kv.items()},
         }
         tmp_meta = meta_path.with_suffix(".json.tmp")
         tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
@@ -879,10 +921,16 @@ class InklingSegmentStore:
         codec = str(meta.get("codec", CODEC_AFFINE4_G64))
         if codec not in _SUPPORTED_CODECS:
             return None
-        parts = int(meta["quant_parts"])
-        if codec == CODEC_AFFINE4_G64 and parts != 3:
+        default_parts = int(meta["quant_parts"])
+        k_parts_map = meta.get("k_parts")
+        v_parts_map = meta.get("v_parts")
+        if codec == CODEC_AFFINE4_G64 and default_parts != 3:
             return None
-        if codec == CODEC_KIVI2_G64_SINK16 and parts not in (1, 4):
+        if codec == CODEC_KIVI2_G64_SINK16 and default_parts not in (1, 4):
+            return None
+        if codec == CODEC_RHT_LM_K3V2 and (k_parts_map is None or v_parts_map is None):
+            return None
+        if codec == CODEC_CHAINLOOP_K322_V2 and (k_parts_map is None or v_parts_map is None):
             return None
         arrays = mx.load(str(weights_path))
         # Invariant: materialize on the loading thread so lazy graphs never
@@ -891,8 +939,10 @@ class InklingSegmentStore:
         global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
         kv_bytes = 0
         for kv_idx in meta["kv_indices"]:
-            qk = tuple(arrays[f"k.{kv_idx}.{p}"] for p in range(parts))
-            qv = tuple(arrays[f"v.{kv_idx}.{p}"] for p in range(parts))
+            nk = int(k_parts_map[str(kv_idx)]) if k_parts_map is not None else default_parts
+            nv = int(v_parts_map[str(kv_idx)]) if v_parts_map is not None else default_parts
+            qk = tuple(arrays[f"k.{kv_idx}.{p}"] for p in range(nk))
+            qv = tuple(arrays[f"v.{kv_idx}.{p}"] for p in range(nv))
             global_kv[int(kv_idx)] = (qk, qv)
             kv_bytes += sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
         tail_ids = np.asarray(arrays["tail_ids"].tolist(), dtype=np.int32)
@@ -1023,16 +1073,34 @@ class InklingSegmentStore:
         global_indices = _global_kv_indices(inner)
         global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
         to_eval: list[Any] = []
-        for kv_idx in global_indices:
-            c = work_cache[kv_idx]
-            # Invariant: mx.contiguous detaches the post-sink slice before 4-bit
-            # quantization so the prefill buffer can be released.
-            k = mx.contiguous(c.keys[..., sink_len : c.offset, :])
-            v = mx.contiguous(c.values[..., sink_len : c.offset, :])
-            qk, qv = _pack_kv(k, v, active_codec)
-            global_kv[kv_idx] = (qk, qv)
-            to_eval.extend(qk)
-            to_eval.extend(qv)
+        if active_codec in RHT_CODECS:
+            raw_kv: dict[int, tuple[mx.array, mx.array]] = {}
+            for kv_idx in global_indices:
+                c = work_cache[kv_idx]
+                raw_kv[kv_idx] = (
+                    mx.contiguous(c.keys[..., sink_len : c.offset, :]),
+                    mx.contiguous(c.values[..., sink_len : c.offset, :]),
+                )
+            global_kv = pack_global_kv_rht(
+                raw_kv,
+                global_indices,
+                active_codec,
+                loop_chain_parents(inner, global_indices),
+            )
+            for qk, qv in global_kv.values():
+                to_eval.extend(qk)
+                to_eval.extend(qv)
+        else:
+            for kv_idx in global_indices:
+                c = work_cache[kv_idx]
+                # Invariant: mx.contiguous detaches the post-sink slice before
+                # quantization so the prefill buffer can be released.
+                k = mx.contiguous(c.keys[..., sink_len : c.offset, :])
+                v = mx.contiguous(c.values[..., sink_len : c.offset, :])
+                qk, qv = _pack_kv(k, v, active_codec)
+                global_kv[kv_idx] = (qk, qv)
+                to_eval.extend(qk)
+                to_eval.extend(qv)
         mx.eval(to_eval)
         kv_bytes = sum(
             sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
@@ -1105,28 +1173,68 @@ class InklingSegmentStore:
             )
             cache = clone_inkling_cache(sink_cache)
             to_eval: list[mx.array] = []
-            reused_seg_tokens = 0
-            for kv_idx in global_indices:
-                k_parts = [sink_cache[kv_idx].keys[..., :sink_len, :]]
-                v_parts = [sink_cache[kv_idx].values[..., :sink_len, :]]
-                total_len = sink_len
-                for idx, seg in enumerate(segments):
-                    qk, qv = seg.global_kv[kv_idx]
-                    kp, vp = _unpack_kv(qk, qv, seg.tokens, seg.codec)
-                    if idx == len(segments) - 1 and trim > 0:
-                        kp = kp[..., :-trim, :]
-                        vp = vp[..., :-trim, :]
-                    if int(kp.shape[-2]) > 0:
-                        k_parts.append(kp)
-                        v_parts.append(vp)
-                        total_len += int(kp.shape[-2])
-                k_cat = mx.concatenate(k_parts, axis=-2) if len(k_parts) > 1 else k_parts[0]
-                v_cat = mx.concatenate(v_parts, axis=-2) if len(v_parts) > 1 else v_parts[0]
-                cache[kv_idx].keys = k_cat
-                cache[kv_idx].values = v_cat
-                cache[kv_idx].offset = total_len
-                to_eval.extend((k_cat, v_cat))
             reused_seg_tokens = sum(seg.tokens for seg in segments) - trim
+            first_codec = segments[0].codec
+            uniform_rht = first_codec in RHT_CODECS and all(
+                seg.codec == first_codec for seg in segments
+            )
+            if uniform_rht:
+                mounted_rht, to_eval = mount_rht_segments(
+                    sink_cache,
+                    sink_len,
+                    global_indices,
+                    segments,
+                    trim,
+                    first_codec,
+                    loop_chain_parents(inner, global_indices),
+                )
+                for kv_idx in global_indices:
+                    k_cat, v_cat = mounted_rht[kv_idx]
+                    cache[kv_idx].keys = k_cat
+                    cache[kv_idx].values = v_cat
+                    cache[kv_idx].offset = int(k_cat.shape[-2])
+            else:
+                chain_parents = (
+                    loop_chain_parents(inner, global_indices)
+                    if any(seg.codec == CODEC_CHAINLOOP_K322_V2 for seg in segments)
+                    else {}
+                )
+                per_seg_rht = [
+                    unpack_segment_rht(
+                        seg,
+                        global_indices,
+                        chain_parents,
+                        trim=trim if idx == len(segments) - 1 else 0,
+                        out_dtype=sink_cache[global_indices[0]].keys.dtype,
+                    )
+                    if seg.codec in RHT_CODECS
+                    else None
+                    for idx, seg in enumerate(segments)
+                ]
+                for kv_idx in global_indices:
+                    k_parts = [sink_cache[kv_idx].keys[..., :sink_len, :]]
+                    v_parts = [sink_cache[kv_idx].values[..., :sink_len, :]]
+                    total_len = sink_len
+                    for idx, seg in enumerate(segments):
+                        rht_map = per_seg_rht[idx]
+                        if rht_map is not None:
+                            kp, vp = rht_map[kv_idx]
+                        else:
+                            qk, qv = seg.global_kv[kv_idx]
+                            kp, vp = _unpack_kv(qk, qv, seg.tokens, seg.codec)
+                            if idx == len(segments) - 1 and trim > 0:
+                                kp = kp[..., :-trim, :]
+                                vp = vp[..., :-trim, :]
+                        if int(kp.shape[-2]) > 0:
+                            k_parts.append(kp)
+                            v_parts.append(vp)
+                            total_len += int(kp.shape[-2])
+                    k_cat = mx.concatenate(k_parts, axis=-2) if len(k_parts) > 1 else k_parts[0]
+                    v_cat = mx.concatenate(v_parts, axis=-2) if len(v_parts) > 1 else v_parts[0]
+                    cache[kv_idx].keys = k_cat
+                    cache[kv_idx].values = v_cat
+                    cache[kv_idx].offset = total_len
+                    to_eval.extend((k_cat, v_cat))
             if use_tail and last_seg.tail is not None:
                 for idx, entry in enumerate(cache):
                     if idx in global_set:

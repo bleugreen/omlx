@@ -238,9 +238,9 @@ class InklingSegmentPrefixLoader:
         trailing_tokens: int = 0,
         separators: bool = False,
         replay_tokens: int = 0,
-        codec: str | None = CODEC_AFFINE4_G64,
+        codec: str | None = None,
     ) -> tuple[list, int]:
-        """Build/reuse 4-bit global NoPE segments for ``files`` and return ``(mounted_cache, prefix_tokens)``."""
+        """Build/reuse global NoPE segments for ``files`` and return ``(mounted_cache, prefix_tokens)``."""
         inner = _unwrap_inkling(model)
         seg_ids = []
         for path, content in files:

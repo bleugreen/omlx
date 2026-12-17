@@ -4734,6 +4734,7 @@ async def create_segment(
                     request.content,
                     frame=request.frame,
                     keep_tail=request.keep_tail,
+                    codec=request.codec,
                 ),
             )
         except ValueError as e:
