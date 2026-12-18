@@ -38,6 +38,7 @@ from ..patches.inkling2 import cache as inkling_cache
 from ..patches.inkling2.processing import Inkling2ImageProcessor
 from .inkling_rht_codec import (
     CODEC_CHAINLOOP_K322_V2,
+    CODEC_MIDLOOP_K322_V2,
     CODEC_RHT_LM_K3V2,
     RHT_CODECS,
     loop_chain_parents,
@@ -56,6 +57,7 @@ _SUPPORTED_CODECS = frozenset(
         CODEC_KIVI2_G64_SINK16,
         CODEC_RHT_LM_K3V2,
         CODEC_CHAINLOOP_K322_V2,
+        CODEC_MIDLOOP_K322_V2,
     }
 )
 _CODEC_VERSIONS = {
@@ -63,6 +65,7 @@ _CODEC_VERSIONS = {
     CODEC_KIVI2_G64_SINK16: 2,
     CODEC_RHT_LM_K3V2: 3,
     CODEC_CHAINLOOP_K322_V2: 4,
+    CODEC_MIDLOOP_K322_V2: 5,
 }
 _PREFILL_STEP = 2048
 _QUANT_BITS = 4
@@ -221,7 +224,7 @@ def _append_global_kv(
         unpack_segment_rht(
             seg,
             global_indices,
-            loop_chain_parents(inner, global_indices),
+            loop_chain_parents(inner, global_indices, codec=seg.codec),
             trim=trim,
             out_dtype=(
                 cache[global_indices[0]].keys.dtype
@@ -928,9 +931,7 @@ class InklingSegmentStore:
             return None
         if codec == CODEC_KIVI2_G64_SINK16 and default_parts not in (1, 4):
             return None
-        if codec == CODEC_RHT_LM_K3V2 and (k_parts_map is None or v_parts_map is None):
-            return None
-        if codec == CODEC_CHAINLOOP_K322_V2 and (k_parts_map is None or v_parts_map is None):
+        if codec in RHT_CODECS and (k_parts_map is None or v_parts_map is None):
             return None
         arrays = mx.load(str(weights_path))
         # Invariant: materialize on the loading thread so lazy graphs never
@@ -1085,7 +1086,7 @@ class InklingSegmentStore:
                 raw_kv,
                 global_indices,
                 active_codec,
-                loop_chain_parents(inner, global_indices),
+                loop_chain_parents(inner, global_indices, codec=active_codec),
             )
             for qk, qv in global_kv.values():
                 to_eval.extend(qk)
@@ -1186,7 +1187,7 @@ class InklingSegmentStore:
                     segments,
                     trim,
                     first_codec,
-                    loop_chain_parents(inner, global_indices),
+                    loop_chain_parents(inner, global_indices, codec=first_codec),
                 )
                 for kv_idx in global_indices:
                     k_cat, v_cat = mounted_rht[kv_idx]
@@ -1194,23 +1195,25 @@ class InklingSegmentStore:
                     cache[kv_idx].values = v_cat
                     cache[kv_idx].offset = int(k_cat.shape[-2])
             else:
-                chain_parents = (
-                    loop_chain_parents(inner, global_indices)
-                    if any(seg.codec == CODEC_CHAINLOOP_K322_V2 for seg in segments)
-                    else {}
-                )
-                per_seg_rht = [
-                    unpack_segment_rht(
-                        seg,
-                        global_indices,
-                        chain_parents,
-                        trim=trim if idx == len(segments) - 1 else 0,
-                        out_dtype=sink_cache[global_indices[0]].keys.dtype,
-                    )
-                    if seg.codec in RHT_CODECS
-                    else None
-                    for idx, seg in enumerate(segments)
-                ]
+                parents_by_codec: dict[str, dict[int, int]] = {}
+                per_seg_rht = []
+                for idx, seg in enumerate(segments):
+                    if seg.codec in RHT_CODECS:
+                        if seg.codec not in parents_by_codec:
+                            parents_by_codec[seg.codec] = loop_chain_parents(
+                                inner, global_indices, codec=seg.codec
+                            )
+                        per_seg_rht.append(
+                            unpack_segment_rht(
+                                seg,
+                                global_indices,
+                                parents_by_codec[seg.codec],
+                                trim=trim if idx == len(segments) - 1 else 0,
+                                out_dtype=sink_cache[global_indices[0]].keys.dtype,
+                            )
+                        )
+                    else:
+                        per_seg_rht.append(None)
                 for kv_idx in global_indices:
                     k_parts = [sink_cache[kv_idx].keys[..., :sink_len, :]]
                     v_parts = [sink_cache[kv_idx].values[..., :sink_len, :]]

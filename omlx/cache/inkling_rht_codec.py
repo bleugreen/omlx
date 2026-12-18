@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Any
 
 import mlx.core as mx
@@ -11,9 +12,14 @@ import numpy as np
 
 CODEC_RHT_LM_K3V2 = "rht_lm_k3v2"
 CODEC_CHAINLOOP_K322_V2 = "chainloop_k322_v2"
-RHT_CODECS = frozenset({CODEC_RHT_LM_K3V2, CODEC_CHAINLOOP_K322_V2})
+CODEC_MIDLOOP_K322_V2 = "midloop_k322_v2"
+RHT_CODECS = frozenset({CODEC_RHT_LM_K3V2, CODEC_CHAINLOOP_K322_V2, CODEC_MIDLOOP_K322_V2})
+LOOP_CHAIN_CODECS = frozenset({CODEC_CHAINLOOP_K322_V2, CODEC_MIDLOOP_K322_V2})
 
-# Optimal N(0, 1) Lloyd-Max centroids (Max 1960)
+# Optimal N(0, 1) Lloyd-Max centroids (Max 1960) and zero-bit debiasing scales:
+#   D_2 = 0.11748 -> 1/(1 - D_2) = 1.13312 (K dot-product unbiased),
+#                    1/sqrt(1 - D_2) = 1.06448 (unit-RMS V unbiased)
+#   D_3 = 0.03454 -> 1/(1 - D_3) = 1.03578 (K dot-product unbiased)
 _LM_2_F32 = mx.array([-1.510418, -0.452780, 0.452780, 1.510418], dtype=mx.float32)
 _LM_3_F32 = mx.array(
     [
@@ -28,7 +34,13 @@ _LM_3_F32 = mx.array(
     ],
     dtype=mx.float32,
 )
+_DEBIAS_K3 = 1.0 / (1.0 - 0.03454)
+_DEBIAS_K2 = 1.0 / (1.0 - 0.11748)
+_DEBIAS_V2_RMS = 1.0 / math.sqrt(1.0 - 0.11748)
 _LM_MAP = {2: _LM_2_F32, 3: _LM_3_F32}
+_LM_3_K_DEBIAS = _LM_3_F32 * _DEBIAS_K3
+_LM_2_K_DEBIAS = _LM_2_F32 * _DEBIAS_K2
+_LM_2_V_RMS = _LM_2_F32 * _DEBIAS_V2_RMS
 
 _SHIFTS_2 = mx.array([0, 2, 4, 6], dtype=mx.uint8)
 _SHIFTS_3 = mx.array([0, 3, 6, 9, 12, 15, 18, 21], dtype=mx.uint32)
@@ -115,7 +127,103 @@ _UNPACK_SINK_SOURCE = r"""
     op[3] = bfloat(z[3]);
 """
 
+_DIRECT8_UNPACK_SINK_SOURCE = r"""
+    const uint t_body = dims[0];
+    const uint s_sink = dims[1];
+    const uint n_heads = dims[2];
+    const uint n_segs = dims[3];
+    const uint t_tot = s_sink + t_body;
+    const uint row = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    if (row >= n_heads * t_tot) return;
+
+    const uint h = row / t_tot;
+    const uint t = row - h * t_tot;
+    device bfloat* op = out + size_t(row) * 128u + lane * 4u;
+
+    if (t < s_sink) {
+        const size_t sb = (size_t(h) * s_sink + t) * 128u + lane * 4u;
+        op[0] = sink[sb];
+        op[1] = sink[sb + 1u];
+        op[2] = sink[sb + 2u];
+        op[3] = sink[sb + 3u];
+        return;
+    }
+
+    const uint bt = t - s_sink;
+    uint seg = 0u;
+    uint local_t = bt;
+    uint seg_len = dims[4];
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < n_segs) {
+            const uint off = dims[12u + s];
+            const uint sl = dims[4u + s];
+            if (bt >= off && bt < off + sl) {
+                seg = s;
+                local_t = bt - off;
+                seg_len = sl;
+            }
+        }
+    }
+
+    const device uint8_t* kp =
+        (seg == 0u) ? p0 : (seg == 1u ? p1 : (seg == 2u ? p2 : (seg == 3u ? p3 :
+        (seg == 4u ? p4 : (seg == 5u ? p5 : (seg == 6u ? p6 : p7))))));
+
+    const size_t srow = size_t(h) * seg_len + local_t;
+    float z[4];
+    if (BITS == 2) {
+        const uint b = uint(kp[srow * 32u + lane]);
+        z[0] = lut[b & 3u];
+        z[1] = lut[(b >> 2) & 3u];
+        z[2] = lut[(b >> 4) & 3u];
+        z[3] = lut[(b >> 6) & 3u];
+    } else {
+        const size_t bo = srow * 48u + (lane >> 1) * 3u + (lane & 1u);
+        const uint raw = uint(kp[bo]) | (uint(kp[bo + 1u]) << 8);
+        const uint w = (lane & 1u) ? (raw >> 4) : raw;
+        z[0] = lut[w & 7u];
+        z[1] = lut[(w >> 3) & 7u];
+        z[2] = lut[(w >> 6) & 7u];
+        z[3] = lut[(w >> 9) & 7u];
+    }
+
+    fwht128_simd(z, lane);
+
+    float sc = 0.08838834764831845f;
+    if (HAS_NORM) {
+        const float nv =
+            (seg == 0u) ? float(n0[srow]) : (seg == 1u ? float(n1[srow]) : (seg == 2u ? float(n2[srow]) : (seg == 3u ? float(n3[srow]) :
+            (seg == 4u ? float(n4[srow]) : (seg == 5u ? float(n5[srow]) : (seg == 6u ? float(n6[srow]) : float(n7[srow])))))));
+        sc *= nv;
+    }
+    const uint sm = (sign_mask[lane >> 3] >> ((lane & 7u) * 4u)) & 15u;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float v = z[j] * sc;
+        z[j] = ((sm >> j) & 1u) ? -v : v;
+    }
+
+    if (HAS_PREV) {
+        const float a =
+            (seg == 0u) ? float(a0[srow]) : (seg == 1u ? float(a1[srow]) : (seg == 2u ? float(a2[srow]) : (seg == 3u ? float(a3[srow]) :
+            (seg == 4u ? float(a4[srow]) : (seg == 5u ? float(a5[srow]) : (seg == 6u ? float(a6[srow]) : float(a7[srow])))))));
+        const size_t pbase = size_t(row) * 128u + lane * 4u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            z[j] = metal::fma(a, float(prev[pbase + j]), z[j]);
+        }
+    }
+
+    op[0] = bfloat(z[0]);
+    op[1] = bfloat(z[1]);
+    op[2] = bfloat(z[2]);
+    op[3] = bfloat(z[3]);
+"""
+
 _KERNEL: Any = None
+_DIRECT8_KERNEL: Any = None
 _DUMMY_F16: mx.array | None = None
 _DUMMY_BF16: mx.array | None = None
 
@@ -135,7 +243,7 @@ def _sign_vectors(dim: int) -> tuple[mx.array, mx.array]:
 
 
 def _get_kernel():
-    global _KERNEL, _DUMMY_F16, _DUMMY_BF16
+    global _KERNEL, _DIRECT8_KERNEL, _DUMMY_F16, _DUMMY_BF16
     if _KERNEL is None:
         _KERNEL = mx.fast.metal_kernel(
             name="omlx_inkling_rht_lm_unpack_sink",
@@ -144,9 +252,36 @@ def _get_kernel():
             header=_FWHT128_HEADER,
             source=_UNPACK_SINK_SOURCE,
         )
+        _DIRECT8_KERNEL = mx.fast.metal_kernel(
+            name="omlx_inkling_rht_unpack_direct8",
+            input_names=[
+                "sink", "lut", "sign_mask", "prev", "dims",
+                "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
+                "n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7",
+                "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+            ],
+            output_names=["out"],
+            header=_FWHT128_HEADER,
+            source=_DIRECT8_UNPACK_SINK_SOURCE,
+        )
         _DUMMY_F16 = mx.zeros((1,), dtype=mx.float16)
         _DUMMY_BF16 = mx.zeros((1,), dtype=mx.bfloat16)
     return _KERNEL, _DUMMY_F16, _DUMMY_BF16
+
+
+def _get_direct8_kernel():
+    if _DIRECT8_KERNEL is None:
+        _get_kernel()
+    return _DIRECT8_KERNEL, _DUMMY_F16, _DUMMY_BF16
+
+
+def _codec_luts(codec: str) -> tuple[mx.array, mx.array, mx.array]:
+    """Return ``(k3_lut, k2_lut, v2_lut)`` for unpacking under ``codec``."""
+    if codec == CODEC_RHT_LM_K3V2:
+        return _LM_3_K_DEBIAS, _LM_2_F32, _LM_2_V_RMS
+    if codec == CODEC_MIDLOOP_K322_V2:
+        return _LM_3_K_DEBIAS, _LM_2_K_DEBIAS, _LM_2_V_RMS
+    return _LM_3_F32, _LM_2_F32, _LM_2_F32
 
 
 def _pack_indices_bytes(idx: mx.array, bits: int) -> mx.array:
@@ -211,11 +346,12 @@ def _unpack_rht_tensor(
     norms: mx.array | None = None,
     prev: mx.array | None = None,
     alphas: mx.array | None = None,
+    lut: mx.array | None = None,
     out_dtype: mx.Dtype = mx.bfloat16,
 ) -> mx.array:
     b, h, t_body, packed_cols = packed.shape
     dim = packed_cols * 4 if bits == 2 else (packed_cols // 3) * 8
-    lut = _LM_MAP[bits]
+    lut_arr = _LM_MAP[bits] if lut is None else lut
     sign_f32, sign_mask = _sign_vectors(dim)
     s_sink = 0 if sink is None else int(sink.shape[2])
 
@@ -235,7 +371,7 @@ def _unpack_rht_tensor(
             inputs=[
                 sink.reshape(-1) if s_sink > 0 else dummy_bf16,
                 packed.reshape(-1),
-                lut,
+                lut_arr,
                 sign_mask,
                 norms.reshape(-1) if has_norm else dummy_f16,
                 prev.reshape(-1) if has_prev else dummy_bf16,
@@ -251,7 +387,7 @@ def _unpack_rht_tensor(
         return out
 
     idx = _unpack_indices_mlx(packed, bits, dim)
-    rec = mx.hadamard_transform(lut[idx]) * sign_f32
+    rec = mx.hadamard_transform(lut_arr[idx]) * sign_f32
     if norms is not None:
         rec = rec * norms.astype(mx.float32)
     if prev is not None and alphas is not None:
@@ -263,8 +399,120 @@ def _unpack_rht_tensor(
     return mx.concatenate([sink.astype(out_dtype), body], axis=2)
 
 
-def loop_chain_parents(inner: Any, global_indices: list[int]) -> dict[int, int]:
-    """Map each looped global kv_idx (pass > 0) to its preceding pass's kv_idx."""
+def _unpack_rht_direct_parts(
+    p_parts: list[mx.array],
+    bits: int,
+    *,
+    sink: mx.array,
+    lut: mx.array,
+    n_parts: list[mx.array] | None = None,
+    prev: mx.array | None = None,
+    a_parts: list[mx.array] | None = None,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    """Direct-to-destination multi-segment unpack (skips packed mx.concatenate)."""
+    n_segs = len(p_parts)
+    b, h, _, packed_cols = p_parts[0].shape
+    dim = packed_cols * 4 if bits == 2 else (packed_cols // 3) * 8
+    s_sink = int(sink.shape[2])
+
+    if (
+        b == 1
+        and 2 <= n_segs <= 8
+        and dim == 128
+        and out_dtype == mx.bfloat16
+        and sink.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+    ):
+        kern, dummy_f16, dummy_bf16 = _get_direct8_kernel()
+        _, sign_mask = _sign_vectors(dim)
+        slens = [int(p.shape[2]) for p in p_parts]
+        offs = []
+        acc = 0
+        for sl in slens:
+            offs.append(acc)
+            acc += sl
+        dims_list = (
+            [acc, s_sink, h, n_segs]
+            + slens
+            + [0] * (8 - n_segs)
+            + offs
+            + [0] * (8 - n_segs)
+        )
+        p_flat = [p.reshape(-1) for p in p_parts]
+        ps = p_flat + [p_flat[0]] * (8 - n_segs)
+        if n_parts is not None:
+            n_flat = [n.reshape(-1) for n in n_parts]
+            ns = n_flat + [n_flat[0]] * (8 - n_segs)
+        else:
+            ns = [dummy_f16] * 8
+        if prev is not None and a_parts is not None:
+            a_flat = [a.reshape(-1) for a in a_parts]
+            als = a_flat + [a_flat[0]] * (8 - n_segs)
+        else:
+            als = [dummy_f16] * 8
+        nrows = h * (s_sink + acc)
+        grid_tgs = (nrows + 3) // 4
+        (out,) = kern(
+            inputs=[
+                sink.reshape(-1),
+                lut,
+                sign_mask,
+                prev.reshape(-1) if prev is not None else dummy_bf16,
+                mx.array(dims_list, dtype=mx.uint32),
+                *ps,
+                *ns,
+                *als,
+            ],
+            template=[
+                ("BITS", bits),
+                ("HAS_NORM", 1 if n_parts is not None else 0),
+                ("HAS_PREV", 1 if prev is not None else 0),
+            ],
+            grid=(grid_tgs * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, h, s_sink + acc, 128)],
+            output_dtypes=[mx.bfloat16],
+        )
+        return out
+
+    packed = mx.concatenate(p_parts, axis=2) if n_segs > 1 else p_parts[0]
+    norms = (
+        (mx.concatenate(n_parts, axis=2) if n_segs > 1 else n_parts[0])
+        if n_parts is not None
+        else None
+    )
+    alphas = (
+        (mx.concatenate(a_parts, axis=2) if n_segs > 1 else a_parts[0])
+        if (prev is not None and a_parts is not None)
+        else None
+    )
+    return _unpack_rht_tensor(
+        packed,
+        bits,
+        sink=sink,
+        norms=norms,
+        prev=prev,
+        alphas=alphas,
+        lut=lut,
+        out_dtype=out_dtype,
+    )
+
+
+def loop_chain_parents(
+    inner: Any,
+    global_indices: list[int],
+    *,
+    codec: str = CODEC_CHAINLOOP_K322_V2,
+) -> dict[int, int]:
+    """Map chained global visits to their anchor visit for looped Inkling 2 models.
+
+    - ``chainloop_k322_v2``: causal chain ``pass 0 -> pass 1 -> pass 2``.
+    - ``midloop_k322_v2``: non-causal middle-pass star ``pass 1 -> {pass 0, pass 2}``
+      (depth-2 parallel unpack, zero compounding across passes).
+    """
+    if codec == CODEC_RHT_LM_K3V2:
+        return {}
     body = getattr(inner, "model", None)
     visit_order_fn = getattr(body, "_visit_order", None)
     cache_layout_fn = getattr(body, "cache_layout", None)
@@ -284,8 +532,14 @@ def loop_chain_parents(inner: Any, global_indices: list[int]) -> dict[int, int]:
         if len(entries) < 2:
             continue
         entries.sort(key=lambda pair: pair[0])
-        for (_, prev_kv), (_, cur_kv) in zip(entries, entries[1:]):
-            parents[cur_kv] = prev_kv
+        if codec == CODEC_MIDLOOP_K322_V2:
+            anchor_kv = entries[len(entries) // 2][1]
+            for _, cur_kv in entries:
+                if cur_kv != anchor_kv:
+                    parents[cur_kv] = anchor_kv
+        else:
+            for (_, prev_kv), (_, cur_kv) in zip(entries, entries[1:]):
+                parents[cur_kv] = prev_kv
     return parents
 
 
@@ -313,7 +567,7 @@ def pack_global_kv_rht(
     codec: str,
     chain_parents: dict[int, int],
 ) -> dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]]:
-    """Pack all global visits of one segment under ``rht_lm_k3v2`` or ``chainloop_k322_v2``."""
+    """Pack all global visits of one segment under an RHT / LoopDelta codec."""
     out: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
     if codec == CODEC_RHT_LM_K3V2:
         for kv_idx in global_indices:
@@ -322,11 +576,12 @@ def pack_global_kv_rht(
             qv = _pack_rht_tensor(v, 2, unit_rms=True)
             out[kv_idx] = (qk, qv)
         return out
-    if codec != CODEC_CHAINLOOP_K322_V2:
+    if codec not in LOOP_CHAIN_CODECS:
         raise ValueError(f"Unsupported RHT codec: {codec!r}")
 
-    # Invariant: chain pass p > 0 residuals off the reconstructed pass p - 1 Key
-    # so pass p - 1 quantization error is absorbed instead of compounding.
+    k3_lut, k2_lut, _ = _codec_luts(codec)
+    # Invariant: chain residuals off the reconstructed anchor Key (using the exact
+    # unpack LUT for this codec) so anchor quantization error is absorbed cleanly.
     reconstructed: dict[int, mx.array] = {}
     for kv_idx in _topological_visits(global_indices, chain_parents):
         k, v = raw_kv[kv_idx]
@@ -336,7 +591,7 @@ def pack_global_kv_rht(
             qk = _pack_rht_tensor(k, 3, unit_rms=False)
             out[kv_idx] = (qk, qv)
             reconstructed[kv_idx] = _unpack_rht_tensor(
-                qk[0], 3, norms=qk[1], out_dtype=k.dtype
+                qk[0], 3, norms=qk[1], lut=k3_lut, out_dtype=k.dtype
             )
         else:
             kp = reconstructed[parent].astype(mx.float32)
@@ -354,6 +609,7 @@ def pack_global_kv_rht(
                 norms=res_norm,
                 prev=reconstructed[parent],
                 alphas=alpha,
+                lut=k2_lut,
                 out_dtype=k.dtype,
             )
     return out
@@ -368,14 +624,16 @@ def mount_rht_segments(
     codec: str,
     chain_parents: dict[int, int],
 ) -> tuple[dict[int, tuple[mx.array, mx.array]], list[mx.array]]:
-    """Concatenate packed RHT/ChainLoop bytes and run one fused Metal unpack+sink kernel per visit."""
+    """Direct-to-destination fused Metal unpack+sink across segments (no packed concat for 2..8 segs)."""
     mounted: dict[int, tuple[mx.array, mx.array]] = {}
     to_eval: list[mx.array] = []
+    is_loop_codec = codec in LOOP_CHAIN_CODECS
     ordered = (
         _topological_visits(global_indices, chain_parents)
-        if codec == CODEC_CHAINLOOP_K322_V2
+        if is_loop_codec
         else list(global_indices)
     )
+    k3_lut, k2_lut, v2_lut = _codec_luts(codec)
     last_idx = len(segments) - 1
 
     def _slice_last(arr: mx.array, seg_idx: int) -> mx.array:
@@ -398,8 +656,9 @@ def mount_rht_segments(
             to_eval.extend((sink_k, sink_v))
             continue
 
-        vp = mx.concatenate(vp_parts, axis=2) if len(vp_parts) > 1 else vp_parts[0]
-        v_full = _unpack_rht_tensor(vp, 2, sink=sink_v, out_dtype=out_dtype)
+        v_full = _unpack_rht_direct_parts(
+            vp_parts, 2, sink=sink_v, lut=v2_lut, out_dtype=out_dtype
+        )
 
         kp_parts = [
             _slice_last(seg.global_kv[kv_idx][0][0], i)
@@ -411,10 +670,8 @@ def mount_rht_segments(
         ]
         kp_parts = [p for p in kp_parts if int(p.shape[2]) > 0]
         kn_parts = [p for p in kn_parts if int(p.shape[2]) > 0]
-        kp = mx.concatenate(kp_parts, axis=2) if len(kp_parts) > 1 else kp_parts[0]
-        kn = mx.concatenate(kn_parts, axis=2) if len(kn_parts) > 1 else kn_parts[0]
 
-        parent = chain_parents.get(kv_idx) if codec == CODEC_CHAINLOOP_K322_V2 else None
+        parent = chain_parents.get(kv_idx) if is_loop_codec else None
         is_chained = (
             parent is not None
             and parent in mounted
@@ -426,22 +683,23 @@ def mount_rht_segments(
                 for i, seg in enumerate(segments)
             ]
             al_parts = [p for p in al_parts if int(p.shape[2]) > 0]
-            al = mx.concatenate(al_parts, axis=2) if len(al_parts) > 1 else al_parts[0]
-            k_full = _unpack_rht_tensor(
-                kp,
+            k_full = _unpack_rht_direct_parts(
+                kp_parts,
                 2,
                 sink=sink_k,
-                norms=kn,
+                lut=k2_lut,
+                n_parts=kn_parts,
                 prev=mounted[parent][0],
-                alphas=al,
+                a_parts=al_parts,
                 out_dtype=out_dtype,
             )
         else:
-            k_full = _unpack_rht_tensor(
-                kp,
+            k_full = _unpack_rht_direct_parts(
+                kp_parts,
                 3,
                 sink=sink_k,
-                norms=kn,
+                lut=k3_lut,
+                n_parts=kn_parts,
                 out_dtype=out_dtype,
             )
         mounted[kv_idx] = (k_full, v_full)
@@ -459,24 +717,34 @@ def unpack_segment_rht(
 ) -> dict[int, tuple[mx.array, mx.array]]:
     """Unpack one segment's global KVs (used for mixed-codec or separators=True mounts)."""
     out: dict[int, tuple[mx.array, mx.array]] = {}
+    is_loop_codec = seg.codec in LOOP_CHAIN_CODECS
     ordered = (
         _topological_visits(global_indices, chain_parents)
-        if seg.codec == CODEC_CHAINLOOP_K322_V2
+        if is_loop_codec
         else list(global_indices)
     )
+    k3_lut, k2_lut, v2_lut = _codec_luts(seg.codec)
     for kv_idx in ordered:
         qk, qv = seg.global_kv[kv_idx]
         vp = qv[0][:, :, :-trim, :] if trim > 0 else qv[0]
         kp = qk[0][:, :, :-trim, :] if trim > 0 else qk[0]
         kn = qk[1][:, :, :-trim, :] if trim > 0 else qk[1]
-        v_part = _unpack_rht_tensor(vp, 2, out_dtype=out_dtype)
-        parent = chain_parents.get(kv_idx) if seg.codec == CODEC_CHAINLOOP_K322_V2 else None
+        v_part = _unpack_rht_tensor(vp, 2, lut=v2_lut, out_dtype=out_dtype)
+        parent = chain_parents.get(kv_idx) if is_loop_codec else None
         if parent is not None and parent in out and len(qk) == 3:
             al = qk[2][:, :, :-trim, :] if trim > 0 else qk[2]
             k_part = _unpack_rht_tensor(
-                kp, 2, norms=kn, prev=out[parent][0], alphas=al, out_dtype=out_dtype
+                kp,
+                2,
+                norms=kn,
+                prev=out[parent][0],
+                alphas=al,
+                lut=k2_lut,
+                out_dtype=out_dtype,
             )
         else:
-            k_part = _unpack_rht_tensor(kp, 3, norms=kn, out_dtype=out_dtype)
+            k_part = _unpack_rht_tensor(
+                kp, 3, norms=kn, lut=k3_lut, out_dtype=out_dtype
+            )
         out[kv_idx] = (k_part, v_part)
     return out
