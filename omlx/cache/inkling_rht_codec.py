@@ -222,8 +222,88 @@ _DIRECT8_UNPACK_SINK_SOURCE = r"""
     op[3] = bfloat(z[3]);
 """
 
+_PACK_SOURCE = r"""
+    const uint nrows = dims[0];
+    const uint row = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    if (row >= nrows) return;
+
+    const size_t base = size_t(row) * 128u + lane * 4u;
+    float z[4];
+    z[0] = float(x[base]);
+    z[1] = float(x[base + 1u]);
+    z[2] = float(x[base + 2u]);
+    z[3] = float(x[base + 3u]);
+
+    if (HAS_PREV) {
+        float p[4];
+        p[0] = float(prev[base]);
+        p[1] = float(prev[base + 1u]);
+        p[2] = float(prev[base + 2u]);
+        p[3] = float(prev[base + 3u]);
+        float dot_xp = z[0] * p[0] + z[1] * p[1] + z[2] * p[2] + z[3] * p[3];
+        float dot_pp = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3];
+        dot_xp = simd_sum(dot_xp);
+        dot_pp = simd_sum(dot_pp);
+        const half a_h = half(dot_xp / (dot_pp + 1e-8f));
+        const float a = float(a_h);
+        if (lane == 0u) alphas[row] = a_h;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            z[j] = float(bfloat(z[j] - a * p[j]));
+        }
+    }
+
+    if (!UNIT_RMS) {
+        float sq = z[0] * z[0] + z[1] * z[1] + z[2] * z[2] + z[3] * z[3];
+        sq = simd_sum(sq);
+        const half nh = half(metal::sqrt(sq * (1.0f / 128.0f) + 1e-8f));
+        const float inv = 1.0f / float(nh);
+        if (lane == 0u) norms[row] = nh;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) z[j] *= inv;
+    }
+
+    const uint sm = (sign_mask[lane >> 3] >> ((lane & 7u) * 4u)) & 15u;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if ((sm >> j) & 1u) z[j] = -z[j];
+    }
+
+    fwht128_simd(z, lane);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) z[j] *= 0.08838834764831845f;
+
+    uint q[4];
+    if (BITS == 2) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = z[j];
+            q[j] = uint(v > -0.981599f) + uint(v > 0.0f) + uint(v > 0.981599f);
+        }
+        packed[size_t(row) * 32u + lane] = uint8_t(q[0] | (q[1] << 2) | (q[2] << 4) | (q[3] << 6));
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = z[j];
+            q[j] = uint(v > -1.7479275f) + uint(v > -1.049957f) + uint(v > -0.5005495f)
+                 + uint(v > 0.0f) + uint(v > 0.5005495f) + uint(v > 1.049957f) + uint(v > 1.7479275f);
+        }
+        const uint w = q[0] | (q[1] << 3) | (q[2] << 6) | (q[3] << 9);
+        const uint mate = simd_shuffle_xor(w, 1u);
+        if ((lane & 1u) == 0u) {
+            const uint comb = w | (mate << 12);
+            const size_t bo = size_t(row) * 48u + (lane >> 1) * 3u;
+            packed[bo] = uint8_t(comb & 0xFFu);
+            packed[bo + 1u] = uint8_t((comb >> 8) & 0xFFu);
+            packed[bo + 2u] = uint8_t((comb >> 16) & 0xFFu);
+        }
+    }
+"""
+
 _KERNEL: Any = None
 _DIRECT8_KERNEL: Any = None
+_PACK_KERNEL: Any = None
 _DUMMY_F16: mx.array | None = None
 _DUMMY_BF16: mx.array | None = None
 
@@ -243,7 +323,7 @@ def _sign_vectors(dim: int) -> tuple[mx.array, mx.array]:
 
 
 def _get_kernel():
-    global _KERNEL, _DIRECT8_KERNEL, _DUMMY_F16, _DUMMY_BF16
+    global _KERNEL, _DIRECT8_KERNEL, _PACK_KERNEL, _DUMMY_F16, _DUMMY_BF16
     if _KERNEL is None:
         _KERNEL = mx.fast.metal_kernel(
             name="omlx_inkling_rht_lm_unpack_sink",
@@ -264,9 +344,22 @@ def _get_kernel():
             header=_FWHT128_HEADER,
             source=_DIRECT8_UNPACK_SINK_SOURCE,
         )
+        _PACK_KERNEL = mx.fast.metal_kernel(
+            name="omlx_inkling_rht_pack128",
+            input_names=["x", "prev", "sign_mask", "dims"],
+            output_names=["packed", "norms", "alphas"],
+            header=_FWHT128_HEADER,
+            source=_PACK_SOURCE,
+        )
         _DUMMY_F16 = mx.zeros((1,), dtype=mx.float16)
         _DUMMY_BF16 = mx.zeros((1,), dtype=mx.bfloat16)
     return _KERNEL, _DUMMY_F16, _DUMMY_BF16
+
+
+def _get_pack_kernel():
+    if _PACK_KERNEL is None:
+        _get_kernel()
+    return _PACK_KERNEL, _DUMMY_BF16
 
 
 def _get_direct8_kernel():
@@ -318,12 +411,63 @@ def _unpack_indices_mlx(packed: mx.array, bits: int, dim: int) -> mx.array:
     raise ValueError(f"Unsupported RHT Lloyd-Max bit width: {bits}")
 
 
-def _pack_rht_tensor(x: mx.array, bits: int, *, unit_rms: bool) -> tuple[mx.array, ...]:
+def _pack_rht_tensor(
+    x: mx.array,
+    bits: int,
+    *,
+    unit_rms: bool,
+    prev: mx.array | None = None,
+) -> tuple[mx.array, ...]:
     dim = int(x.shape[-1])
     if dim < 8 or (dim & (dim - 1)) != 0:
         raise ValueError(f"RHT codec requires power-of-two head_dim >= 8, got {dim}")
-    sign_f32, _ = _sign_vectors(dim)
+    sign_f32, sign_mask = _sign_vectors(dim)
+    if (
+        dim == 128
+        and x.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+        and (prev is None or prev.dtype == mx.bfloat16)
+    ):
+        kern, dummy_bf16 = _get_pack_kernel()
+        b, h, t, _ = x.shape
+        nrows = b * h * t
+        pcols = 32 if bits == 2 else 48
+        has_prev = 1 if prev is not None else 0
+        grid_tgs = (nrows + 3) // 4
+        packed, norms, alphas = kern(
+            inputs=[
+                mx.contiguous(x).reshape(-1),
+                mx.contiguous(prev).reshape(-1) if has_prev else dummy_bf16,
+                sign_mask,
+                mx.array([nrows], dtype=mx.uint32),
+            ],
+            template=[
+                ("BITS", bits),
+                ("UNIT_RMS", 1 if unit_rms else 0),
+                ("HAS_PREV", has_prev),
+            ],
+            grid=(grid_tgs * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[
+                (b, h, t, pcols),
+                (1,) if unit_rms else (b, h, t, 1),
+                (b, h, t, 1) if has_prev else (1,),
+            ],
+            output_dtypes=[mx.uint8, mx.float16, mx.float16],
+        )
+        if unit_rms:
+            return (packed,)
+        return (packed, norms, alphas) if has_prev else (packed, norms)
+
     xf = x.astype(mx.float32)
+    alpha = None
+    if prev is not None:
+        kp = prev.astype(mx.float32)
+        alpha = (
+            mx.sum(xf * kp, axis=-1, keepdims=True)
+            / (mx.sum(kp * kp, axis=-1, keepdims=True) + 1e-8)
+        ).astype(mx.float16)
+        xf = (xf - alpha.astype(mx.float32) * kp).astype(x.dtype).astype(mx.float32)
     if unit_rms:
         norm = None
         u = xf
@@ -335,7 +479,9 @@ def _pack_rht_tensor(x: mx.array, bits: int, *, unit_rms: bool) -> tuple[mx.arra
     th = 0.5 * (lut[:-1] + lut[1:])
     idx = mx.sum(rot[..., None] > th, axis=-1).astype(mx.uint8)
     packed = _pack_indices_bytes(idx, bits)
-    return (packed,) if norm is None else (packed, norm)
+    if norm is None:
+        return (packed,)
+    return (packed, norm, alpha) if alpha is not None else (packed, norm)
 
 
 def _unpack_rht_tensor(
@@ -594,14 +740,9 @@ def pack_global_kv_rht(
                 qk[0], 3, norms=qk[1], lut=k3_lut, out_dtype=k.dtype
             )
         else:
-            kp = reconstructed[parent].astype(mx.float32)
-            kc = k.astype(mx.float32)
-            alpha = (
-                mx.sum(kc * kp, axis=-1, keepdims=True)
-                / (mx.sum(kp * kp, axis=-1, keepdims=True) + 1e-8)
-            ).astype(mx.float16)
-            res = (kc - alpha.astype(mx.float32) * kp).astype(k.dtype)
-            res_packed, res_norm = _pack_rht_tensor(res, 2, unit_rms=False)
+            res_packed, res_norm, alpha = _pack_rht_tensor(
+                k, 2, unit_rms=False, prev=reconstructed[parent]
+            )
             out[kv_idx] = ((res_packed, res_norm, alpha), qv)
             reconstructed[kv_idx] = _unpack_rht_tensor(
                 res_packed,

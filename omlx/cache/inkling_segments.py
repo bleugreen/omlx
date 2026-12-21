@@ -76,6 +76,8 @@ _KIVI2_SINK_TOKENS = 16
 _MAX_TAIL_BATCH = 8
 _MAX_SHARED_TAIL_BATCH = 64
 _SHARED_TAIL_TOKEN_BUDGET = 4096
+_MAX_PACK_BATCH = 32
+_PACK_TOKEN_BUDGET = 3072
 _MAX_MOUNTED_PREFIXES = 2
 _TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 _MIN_STORE_BYTES = 1024**3
@@ -511,6 +513,45 @@ def _cache_nbytes(cache: list) -> int:
         else:
             total += sum(arr.nbytes for arr in entry.cache if arr is not None)
     return total
+
+
+def make_pack_cache(sink_cache: list, batch_size: int) -> list:
+    """Mutable global KVCache + ephemeral sliding/conv views for segment packing without tail snapshots."""
+    out = []
+    for entry in sink_cache:
+        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+            c = type(entry)()
+            c.keys = _repeat_or_keep(entry.keys[..., : entry.offset, :], batch_size)
+            c.values = _repeat_or_keep(entry.values[..., : entry.offset, :], batch_size)
+            c.offset = entry.offset
+            out.append(c)
+        elif isinstance(entry, inkling_cache.ArraysCache):
+            out.append(
+                inkling_cache.EphemeralSlidingCache(entry.cache, entry.window, batch_size)
+            )
+        else:
+            out.append(inkling_cache.EphemeralConvCache(entry.cache, batch_size))
+    return out
+
+
+def _prefill_hidden_only(inner: Any, tokens: mx.array, cache: list, eval_kv: list[int] | None = None) -> None:
+    use_body = callable(getattr(inner, "model", None)) and not getattr(
+        inner.model, "_reference_visits", None
+    )
+    total = int(tokens.shape[1])
+    pos = 0
+    while pos < total:
+        end = min(total, pos + _PREFILL_STEP)
+        chunk = tokens[:, pos:end]
+        if use_body:
+            inner.model(chunk, cache, None, capture={})
+        else:
+            inner(chunk, cache=cache)
+        if eval_kv is not None:
+            mx.eval([cache[idx].state for idx in eval_kv])
+        else:
+            mx.eval([c.state for c in cache])
+        pos = end
 
 
 def _prefill_tokens(inner: Any, token_ids: list[int], cache: list) -> mx.array:
@@ -1202,10 +1243,15 @@ class InklingSegmentStore:
         if not file_ids:
             raise ValueError("segment content produced zero tokens")
 
-        work_cache = clone_inkling_cache(sink_cache)
-        _prefill_tokens(inner, file_ids, work_cache)
-
         global_indices = _global_kv_indices(inner)
+        if not keep_tail and len(file_ids) <= _PREFILL_STEP:
+            work_cache = make_pack_cache(sink_cache, batch_size=1)
+            _prefill_hidden_only(
+                inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache, global_indices
+            )
+        else:
+            work_cache = clone_inkling_cache(sink_cache)
+            _prefill_hidden_only(inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache)
         global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
         to_eval: list[Any] = []
         if active_codec in RHT_CODECS:
@@ -1264,6 +1310,162 @@ class InklingSegmentStore:
         self._save_to_disk(seg)
         self._insert(seg)
         return seg, True
+
+    def build_segments(
+        self,
+        model: Any,
+        tokenizer: Any,
+        model_key: str,
+        items: list[tuple[str, str]],
+        *,
+        frame: str = DEFAULT_SEGMENT_FRAME,
+        keep_tail: bool = False,
+        codec: str | None = None,
+        max_batch: int = _MAX_PACK_BATCH,
+        token_budget: int = _PACK_TOKEN_BUDGET,
+    ) -> list[tuple[InklingSegment, bool]]:
+        """Build or reuse multiple framed segments using token-budgeted batched prefill and fused packing."""
+        if not items:
+            return []
+        inner = _unwrap_inkling(model)
+        active_codec = self.codec if codec is None else codec
+        if active_codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported Inkling segment codec: {active_codec!r}")
+        if keep_tail or len(items) == 1:
+            return [
+                self.build_segment(
+                    inner,
+                    tokenizer,
+                    model_key,
+                    path,
+                    content,
+                    frame=frame,
+                    keep_tail=keep_tail,
+                    codec=active_codec,
+                )
+                for path, content in items
+            ]
+
+        results: list[tuple[InklingSegment, bool] | None] = [None] * len(items)
+        pending: list[tuple[int, str, str, str, list[int]]] = []
+        seen_pending: dict[str, int] = {}
+        dup_of: list[tuple[int, int]] = []
+        for idx, (path, content) in enumerate(items):
+            seg_id = _segment_digest(model_key, frame, path, content, active_codec)
+            existing = self.get(seg_id)
+            if existing is not None:
+                results[idx] = (existing, False)
+                continue
+            if seg_id in seen_pending:
+                dup_of.append((idx, seen_pending[seg_id]))
+                continue
+            file_ids = list(
+                tokenizer.encode(_frame_text(path, content), add_special_tokens=False)
+            )
+            if not file_ids:
+                raise ValueError(f"segment content produced zero tokens: {path!r}")
+            seen_pending[seg_id] = idx
+            pending.append((idx, seg_id, path, content, file_ids))
+
+        if not pending:
+            return [r for r in results if r is not None]
+
+        sink_len, sink_cache = self._get_or_build_sink(inner, tokenizer, model_key, frame)
+        global_indices = _global_kv_indices(inner)
+        chain_parents = (
+            loop_chain_parents(inner, global_indices, codec=active_codec)
+            if active_codec in RHT_CODECS
+            else {}
+        )
+        window = _sliding_window_size(inner)
+
+        # Invariant: files > _PREFILL_STEP need multi-chunk sliding/conv state,
+        # so they run via build_segment while <= _PREFILL_STEP files batch together.
+        short_pending = [p for p in pending if len(p[4]) <= _PREFILL_STEP]
+        long_pending = [p for p in pending if len(p[4]) > _PREFILL_STEP]
+        for idx, _, path, content, _ in long_pending:
+            results[idx] = self.build_segment(
+                inner,
+                tokenizer,
+                model_key,
+                path,
+                content,
+                frame=frame,
+                keep_tail=False,
+                codec=active_codec,
+            )
+
+        if short_pending:
+            short_ids = [p[4] for p in short_pending]
+            order = sorted(range(len(short_pending)), key=lambda i: len(short_ids[i]))
+            batches = _pack_tail_batches(short_ids, order, max_batch, token_budget)
+            for batch_indices in batches:
+                batch_items = [short_pending[i] for i in batch_indices]
+                b = len(batch_items)
+                lengths = [len(p[4]) for p in batch_items]
+                max_len = max(lengths)
+                padded = np.zeros((b, max_len), dtype=np.int32)
+                for row, p in enumerate(batch_items):
+                    padded[row, : len(p[4])] = p[4]
+                work_cache = make_pack_cache(sink_cache, batch_size=b)
+                _prefill_hidden_only(
+                    inner, mx.array(padded), work_cache, global_indices
+                )
+                raw_kv = {
+                    kv_idx: (
+                        mx.contiguous(work_cache[kv_idx].keys[..., sink_len : sink_len + max_len, :]),
+                        mx.contiguous(work_cache[kv_idx].values[..., sink_len : sink_len + max_len, :]),
+                    )
+                    for kv_idx in global_indices
+                }
+                if active_codec in RHT_CODECS:
+                    packed_batch = pack_global_kv_rht(
+                        raw_kv, global_indices, active_codec, chain_parents
+                    )
+                else:
+                    packed_batch = {
+                        kv_idx: _pack_kv(k, v, active_codec)
+                        for kv_idx, (k, v) in raw_kv.items()
+                    }
+                per_file_kvs: list[dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]]] = []
+                to_eval: list[mx.array] = []
+                for row, length in enumerate(lengths):
+                    f_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
+                    for kv_idx, (qk, qv) in packed_batch.items():
+                        fk = tuple(mx.contiguous(a[row : row + 1, :, :length, :]) for a in qk)
+                        fv = tuple(mx.contiguous(a[row : row + 1, :, :length, :]) for a in qv)
+                        f_kv[kv_idx] = (fk, fv)
+                        to_eval.extend(fk)
+                        to_eval.extend(fv)
+                    per_file_kvs.append(f_kv)
+                mx.eval(to_eval)
+                for (orig_idx, seg_id, path, _, file_ids), f_kv in zip(
+                    batch_items, per_file_kvs, strict=True
+                ):
+                    kv_bytes = sum(
+                        sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
+                        for qk, qv in f_kv.values()
+                    )
+                    seg = InklingSegment(
+                        segment_id=seg_id,
+                        model_key=model_key,
+                        frame=frame,
+                        path=path,
+                        tokens=len(file_ids),
+                        global_kv=f_kv,
+                        tail_ids=np.asarray(file_ids[-window:], dtype=np.int32),
+                        kv_bytes=kv_bytes,
+                        codec=active_codec,
+                    )
+                    self._save_to_disk(seg)
+                    self._insert(seg)
+                    results[orig_idx] = (seg, True)
+
+        for dup_idx, first_idx in dup_of:
+            first_res = results[first_idx]
+            assert first_res is not None
+            results[dup_idx] = (first_res[0], False)
+        return [r for r in results if r is not None]
 
     def assemble_cache(
         self,

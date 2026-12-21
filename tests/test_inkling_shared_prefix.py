@@ -4,9 +4,11 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 
+from omlx.cache import inkling_rht_codec
 from omlx.cache.inkling_segments import (
     _pack_tail_batches,
     clone_inkling_cache,
+    make_pack_cache,
     make_shared_prefix_cache,
 )
 from omlx.custom_kernels.nax import is_nax_available
@@ -103,4 +105,60 @@ def test_pack_tail_batches_and_shared_prefix_cache():
     assert isinstance(shared[1], inkling_cache.EphemeralSlidingCache)
     shared[1][inkling_cache.CONV] = mx.ones((16, 3, 128), dtype=mx.float32)
     assert shared[1].cache[inkling_cache.CONV] is None
+    pack = make_pack_cache(base, batch_size=4)
+    assert pack[0].keys.shape[0] == 4
+    assert isinstance(pack[1], inkling_cache.EphemeralSlidingCache)
     assert clone_inkling_cache(base, batch_size=2)[0].keys.shape[0] == 2
+
+
+@pytest.mark.parametrize("bits,unit_rms,chained", [(3, False, False), (2, True, False), (2, False, True)])
+def test_fused_rht_pack_matches_reference(bits: int, unit_rms: bool, chained: bool):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("GPU unavailable")
+    k0, k1 = mx.random.split(mx.random.key(bits * 10 + int(chained)), 2)
+    x = (0.5 * mx.random.normal((2, 4, 37, 128), key=k0)).astype(mx.bfloat16)
+    prev = (0.5 * mx.random.normal((2, 4, 37, 128), key=k1)).astype(mx.bfloat16) if chained else None
+    got = inkling_rht_codec._pack_rht_tensor(x, bits, unit_rms=unit_rms, prev=prev)
+
+    # Exact MLX reference on bfloat16 inputs (matching bf16 residual cast)
+    xf = x.astype(mx.float32)
+    alpha = None
+    if prev is not None:
+        kp = prev.astype(mx.float32)
+        alpha = (
+            mx.sum(xf * kp, axis=-1, keepdims=True)
+            / (mx.sum(kp * kp, axis=-1, keepdims=True) + 1e-8)
+        ).astype(mx.float16)
+        xf = (xf - alpha.astype(mx.float32) * kp).astype(mx.bfloat16).astype(mx.float32)
+    if unit_rms:
+        norm = None
+        u = xf
+    else:
+        norm = mx.sqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-8).astype(mx.float16)
+        u = xf / norm.astype(mx.float32)
+    sign_f32, _ = inkling_rht_codec._sign_vectors(128)
+    rot = mx.hadamard_transform(u * sign_f32)
+    lut = inkling_rht_codec._LM_MAP[bits]
+    th = 0.5 * (lut[:-1] + lut[1:])
+    idx = mx.sum(rot[..., None] > th, axis=-1).astype(mx.uint8)
+    ref_packed = inkling_rht_codec._pack_indices_bytes(idx, bits)
+    ref = (ref_packed,) if unit_rms else ((ref_packed, norm, alpha) if chained else (ref_packed, norm))
+
+    mx.eval(got, ref)
+    assert len(got) == len(ref)
+    for g, r in zip(got, ref, strict=True):
+        if g.dtype == mx.uint8:
+            assert float(mx.mean(g == r).item()) > 0.999
+        else:
+            assert float(mx.abs(g.astype(mx.float32) - r.astype(mx.float32)).max().item()) <= 2e-3
+    rec = inkling_rht_codec._unpack_rht_tensor(
+        got[0],
+        bits,
+        norms=None if unit_rms else got[1],
+        prev=prev,
+        alphas=got[2] if chained else None,
+        out_dtype=mx.bfloat16,
+    )
+    mx.eval(rec)
+    assert rec.shape == x.shape
+
