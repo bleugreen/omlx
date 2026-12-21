@@ -74,6 +74,9 @@ _KIVI2_BITS = 2
 _KIVI2_GROUP_SIZE = 64
 _KIVI2_SINK_TOKENS = 16
 _MAX_TAIL_BATCH = 8
+_MAX_SHARED_TAIL_BATCH = 64
+_SHARED_TAIL_TOKEN_BUDGET = 4096
+_MAX_MOUNTED_PREFIXES = 2
 _TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 _MIN_STORE_BYTES = 1024**3
 _MAX_AUTO_STORE_BYTES = 16 * 1024**3
@@ -436,6 +439,68 @@ def clone_inkling_cache(cache: list, batch_size: int = 1) -> list:
     return cloned
 
 
+def make_shared_prefix_cache(base_cache: list, batch_size: int) -> list:
+    """Build a zero-copy read-only view of a single-row Inkling 2 cache for one-shot tail scoring."""
+    shared = []
+    for entry in base_cache:
+        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+            if entry.keys is None or entry.offset <= 0:
+                shared.append(type(entry)())
+            else:
+                shared.append(
+                    inkling_cache.SharedPrefixKVCache(
+                        entry.keys[..., : entry.offset, :],
+                        entry.values[..., : entry.offset, :],
+                        getattr(entry, "left_padding", None),
+                    )
+                )
+        elif isinstance(entry, inkling_cache.ArraysCache):
+            shared.append(
+                inkling_cache.EphemeralSlidingCache(
+                    entry.cache, entry.window, batch_size
+                )
+            )
+        else:
+            shared.append(inkling_cache.EphemeralConvCache(entry.cache, batch_size))
+    return shared
+
+
+def _cache_batch_size(cache: list) -> int:
+    for entry in cache:
+        if hasattr(entry, "keys") and entry.keys is not None:
+            return int(entry.keys.shape[0])
+        if hasattr(entry, "cache"):
+            for arr in entry.cache:
+                if arr is not None:
+                    return int(arr.shape[0])
+    return 1
+
+
+def _is_shared_prefix_cache(cache: list) -> bool:
+    return any(isinstance(c, inkling_cache.SharedPrefixKVCache) for c in cache)
+
+
+def _pack_tail_batches(
+    tails: list[list[int]],
+    order: list[int],
+    max_batch: int,
+    token_budget: int,
+) -> list[list[int]]:
+    batches: list[list[int]] = []
+    cur: list[int] = []
+    for idx in order:
+        tail_len = len(tails[idx])
+        if cur and (
+            len(cur) >= max_batch or (len(cur) + 1) * tail_len > token_budget
+        ):
+            batches.append(cur)
+            cur = []
+        cur.append(idx)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def _cache_nbytes(cache: list) -> int:
     total = 0
     for entry in cache:
@@ -736,7 +801,12 @@ def _lm_head_rows(head: Any, ids: mx.array) -> mx.array:
 
 
 def _prefill_batched_option_logits(
-    inner: Any, tails: list[list[int]], cache: list, option_ids: mx.array
+    inner: Any,
+    tails: list[list[int]],
+    cache: list,
+    option_ids: mx.array,
+    *,
+    lm_head_rows: mx.array | None = None,
 ) -> mx.array:
     batch_size = len(tails)
     lengths = [len(t) for t in tails]
@@ -750,30 +820,39 @@ def _prefill_batched_option_logits(
         and callable(getattr(inner, "model", None))
         and not getattr(inner.model, "_reference_visits", None)
     )
-    final_rows: list[mx.array | None] = [None] * batch_size
-    start = 0
-    while start < total:
-        end = min(total, start + _PREFILL_STEP)
-        chunk = tokens[:, start:end]
-        out = (
-            inner.model(chunk, cache, None, capture={})
-            if use_hidden
-            else inner(chunk, cache=cache)
-        )
-        to_eval: list[Any] = [[c.state for c in cache]]
-        for row, length in enumerate(lengths):
-            target = length - 1
-            if start <= target < end:
-                final_rows[row] = out[row, target - start]
-                to_eval.append(final_rows[row])
-        mx.eval(*to_eval)
-        start = end
-    stacked = mx.stack(final_rows, axis=0)
+    if use_hidden and total <= _PREFILL_STEP and _is_shared_prefix_cache(cache):
+        out = inner.model(tokens, cache, None, capture={})
+        last_idx = mx.array([length - 1 for length in lengths], dtype=mx.int32)
+        stacked = out[mx.arange(batch_size, dtype=mx.int32), last_idx]
+    else:
+        final_rows: list[mx.array | None] = [None] * batch_size
+        start = 0
+        while start < total:
+            end = min(total, start + _PREFILL_STEP)
+            chunk = tokens[:, start:end]
+            out = (
+                inner.model(chunk, cache, None, capture={})
+                if use_hidden
+                else inner(chunk, cache=cache)
+            )
+            to_eval: list[Any] = [[c.state for c in cache]]
+            for row, length in enumerate(lengths):
+                target = length - 1
+                if start <= target < end:
+                    final_rows[row] = out[row, target - start]
+                    to_eval.append(final_rows[row])
+            mx.eval(*to_eval)
+            start = end
+        stacked = mx.stack(final_rows, axis=0)
     if not use_hidden:
         return stacked[:, option_ids].astype(mx.float32)
     # Invariant: accumulate option logits and softcap in fp32 so bf16 ULP steps
     # (0.125 in [16, 32)) do not quantize decision probabilities into ties.
-    rows = _lm_head_rows(inner.lm_head, option_ids).astype(mx.float32)
+    rows = (
+        _lm_head_rows(inner.lm_head, option_ids).astype(mx.float32)
+        if lm_head_rows is None
+        else lm_head_rows
+    )
     logits = stacked.astype(mx.float32) @ rows.T
     bias = getattr(inner.lm_head, "bias", None)
     if bias is not None:
@@ -781,7 +860,58 @@ def _prefill_batched_option_logits(
     softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
     if softcap > 0.0:
         logits = softcap * mx.tanh(logits / softcap)
+    mx.eval(logits)
     return logits
+
+
+def score_shared_prefix_tails(
+    model: Any,
+    base_cache: list,
+    tails: list[list[int]],
+    option_ids: mx.array | list[int],
+    *,
+    max_batch: int = _MAX_SHARED_TAIL_BATCH,
+    token_budget: int = _SHARED_TAIL_TOKEN_BUDGET,
+) -> mx.array:
+    """Score arbitrary variable-length query tails over a shared mounted Inkling 2 prefix."""
+    inner = _unwrap_inkling(model)
+    opt = (
+        option_ids
+        if isinstance(option_ids, mx.array)
+        else mx.array(option_ids, dtype=mx.int32)
+    )
+    if not tails:
+        return mx.zeros((0, int(opt.shape[0])), dtype=mx.float32)
+    use_hidden = (
+        hasattr(inner, "lm_head")
+        and callable(getattr(inner, "model", None))
+        and not getattr(inner.model, "_reference_visits", None)
+    )
+    lm_rows = (
+        _lm_head_rows(inner.lm_head, opt).astype(mx.float32) if use_hidden else None
+    )
+    can_share = _cache_batch_size(base_cache) == 1
+    order = sorted(range(len(tails)), key=lambda i: len(tails[i]))
+    batches = (
+        _pack_tail_batches(tails, order, max_batch, token_budget)
+        if can_share
+        else [order[s : s + _MAX_TAIL_BATCH] for s in range(0, len(order), _MAX_TAIL_BATCH)]
+    )
+    out_rows: list[mx.array | None] = [None] * len(tails)
+    for indices in batches:
+        batch_tails = [tails[i] for i in indices]
+        # Invariant: shared read-only caches handle single-chunk tails (<= _PREFILL_STEP);
+        # multi-chunk tails fall back to a mutable cloned cache.
+        if can_share and max(len(t) for t in batch_tails) <= _PREFILL_STEP:
+            work_cache = make_shared_prefix_cache(base_cache, len(batch_tails))
+        else:
+            work_cache = clone_inkling_cache(base_cache, batch_size=len(batch_tails))
+        logits = _prefill_batched_option_logits(
+            inner, batch_tails, work_cache, opt, lm_head_rows=lm_rows
+        )
+        for row, idx in enumerate(indices):
+            out_rows[idx] = logits[row]
+    return mx.stack(out_rows, axis=0)
 
 
 def _snapshot_tail(cache: list, global_indices: set[int]) -> tuple[dict, int]:
@@ -852,6 +982,9 @@ class InklingSegmentStore:
         self.misses = 0
         self._segments: OrderedDict[str, InklingSegment] = OrderedDict()
         self._sinks: dict[tuple[str, str], tuple[int, list]] = {}
+        self._mounted_prefixes: OrderedDict[
+            tuple[str, tuple[str, ...], str, int], tuple[list, int, int]
+        ] = OrderedDict()
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
@@ -964,6 +1097,7 @@ class InklingSegmentStore:
             existing = self._segments.pop(seg.segment_id, None)
             if existing is not None:
                 self.nbytes -= existing.nbytes
+                self._mounted_prefixes.clear()
             base_bytes = seg.kv_bytes + seg.tail_ids.nbytes
             if base_bytes > self.max_bytes:
                 return
@@ -1351,7 +1485,45 @@ class InklingSegmentStore:
         )
         # Invariant: mounted segments, optional separators, and sliding-window
         # reprefill always run under unadapted base weights W_0 (delta_W = 0).
-        if segment_ids:
+        readonly_mount_ok = bool(
+            segment_ids
+            and not separators
+            and not tail_ids
+            and tail_embeds is None
+            and replay_tokens <= 0
+        )
+        if readonly_mount_ok:
+            mount_key = (model_key, tuple(segment_ids), frame, int(replay_tokens))
+            with self._lock:
+                cached_mount = self._mounted_prefixes.get(mount_key)
+                if cached_mount is not None:
+                    self._mounted_prefixes.move_to_end(mount_key)
+            if cached_mount is not None:
+                mounted_cache, prefix_tokens, reused_prefix = cached_mount
+            else:
+                mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
+                    self.assemble_cache(
+                        inner,
+                        tokenizer,
+                        model_key,
+                        segment_ids,
+                        frame=frame,
+                        trailing_tokens=0,
+                        separators=False,
+                        replay_tokens=0,
+                    )
+                )
+                if reprefill_ids:
+                    _prefill_tokens(inner, reprefill_ids, mounted_cache)
+                with self._lock:
+                    self._mounted_prefixes[mount_key] = (
+                        mounted_cache,
+                        prefix_tokens,
+                        reused_prefix,
+                    )
+                    while len(self._mounted_prefixes) > _MAX_MOUNTED_PREFIXES:
+                        self._mounted_prefixes.popitem(last=False)
+        elif segment_ids:
             mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
                 self.assemble_cache(
                     inner,
@@ -1595,27 +1767,52 @@ class InklingSegmentStore:
         slot_adapters: list[ResidentInklingAdapter | None] | None = None,
     ) -> list[list[float] | None]:
         order = sorted(range(len(tails)), key=lambda i: len(tails[i]))
-        row_bytes = max(1, _cache_nbytes(base_cache))
-        if slot_cache_rows is not None:
-            n_rows = max(1, len(set(slot_cache_rows)))
-            row_bytes = max(1, row_bytes // n_rows)
-        max_batch = min(
-            _MAX_TAIL_BATCH,
-            max(1, _TAIL_BATCH_MEMORY_LIMIT // row_bytes),
-        )
         max_count = max(counts)
         flat_list = [t for ids in letter_ids[:max_count] for t in ids]
         option_ids = mx.array(flat_list)
+        use_hidden = (
+            hasattr(inner, "lm_head")
+            and callable(getattr(inner, "model", None))
+            and not getattr(inner.model, "_reference_visits", None)
+        )
+        lm_rows = (
+            _lm_head_rows(inner.lm_head, option_ids).astype(mx.float32)
+            if use_hidden
+            else None
+        )
         col_slices: list[tuple[list[int], int]] = []
         pos = 0
         for ids in letter_ids[:max_count]:
             col_slices.append((list(range(pos, pos + len(ids))), len(ids)))
             pos += len(ids)
-        results: list[list[float] | None] = [None] * len(tails)
-        for start in range(0, len(order), max_batch):
-            indices = order[start : start + max_batch]
-            batch_tails = [tails[i] for i in indices]
+
+        can_share = (
+            slot_cache_rows is None or len(set(slot_cache_rows)) == 1
+        ) and _cache_batch_size(base_cache) == 1
+        if can_share:
+            batches = _pack_tail_batches(
+                tails, order, _MAX_SHARED_TAIL_BATCH, _SHARED_TAIL_TOKEN_BUDGET
+            )
+        else:
+            row_bytes = max(1, _cache_nbytes(base_cache))
             if slot_cache_rows is not None:
+                n_rows = max(1, len(set(slot_cache_rows)))
+                row_bytes = max(1, row_bytes // n_rows)
+            max_batch = min(
+                _MAX_TAIL_BATCH,
+                max(1, _TAIL_BATCH_MEMORY_LIMIT // row_bytes),
+            )
+            batches = [
+                order[start : start + max_batch]
+                for start in range(0, len(order), max_batch)
+            ]
+
+        results: list[list[float] | None] = [None] * len(tails)
+        for indices in batches:
+            batch_tails = [tails[i] for i in indices]
+            if can_share and max(len(t) for t in batch_tails) <= _PREFILL_STEP:
+                work_cache = make_shared_prefix_cache(base_cache, len(batch_tails))
+            elif slot_cache_rows is not None:
                 work_cache = _gather_inkling_cache(
                     base_cache, [slot_cache_rows[i] for i in indices]
                 )
@@ -1625,11 +1822,11 @@ class InklingSegmentStore:
                 stacked = _stack_adapters_for_slots([slot_adapters[i] for i in indices])
                 with active_inkling_adapter(inner, stacked):
                     option_logits = _prefill_batched_option_logits(
-                        inner, batch_tails, work_cache, option_ids
+                        inner, batch_tails, work_cache, option_ids, lm_head_rows=lm_rows
                     )
             else:
                 option_logits = _prefill_batched_option_logits(
-                    inner, batch_tails, work_cache, option_ids
+                    inner, batch_tails, work_cache, option_ids, lm_head_rows=lm_rows
                 )
             table = np.asarray(option_logits.tolist(), dtype=np.float64)
             for row, idx in enumerate(indices):

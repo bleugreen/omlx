@@ -2069,7 +2069,18 @@ def sorted_gather_qmm(
     built or the instantiation failed its one-time self-test; the caller
     then keeps the stock path.
     """
-    if not supports(x, w, scales, biases, indices, group_size, bits, mode, row_map):
+    if not supports(
+        x,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size,
+        bits,
+        mode,
+        row_map,
+        allow_low_bit_affine=True,
+    ):
         return None
     M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])

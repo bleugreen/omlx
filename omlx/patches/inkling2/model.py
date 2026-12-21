@@ -32,6 +32,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ...utils import nax_attention
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -963,6 +964,66 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
+        if isinstance(kv, windows.SharedPrefixKVCache):
+            if (
+                not self.window
+                and not kernels.is_differentiable()
+                and not is_row_exact_armed()
+            ):
+                out = nax_attention.nax_banded_sink_attention_split_prefix(
+                    q,
+                    kv.keys,
+                    kv.values,
+                    k,
+                    v,
+                    rel,
+                    sink,
+                    scale=self.scale,
+                    left_padding=kv.left_padding,
+                )
+                if out is not None:
+                    return out
+            b = q.shape[0]
+            k_cat = mx.concatenate(
+                [mx.broadcast_to(kv.keys, (b, *kv.keys.shape[1:])), k], axis=2
+            )
+            v_cat = mx.concatenate(
+                [mx.broadcast_to(kv.values, (b, *kv.values.shape[1:])), v], axis=2
+            )
+            return kernels.banded_sink_attention(
+                q,
+                k_cat,
+                v_cat,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=kv.left_padding,
+            )
+        if kv is None and isinstance(state, windows.EphemeralSlidingCache):
+            b = q.shape[0]
+            left_padding = None
+            if state.prefix_keys is not None:
+                k = mx.concatenate(
+                    [mx.broadcast_to(state.prefix_keys, (b, *state.prefix_keys.shape[1:])), k],
+                    axis=2,
+                )
+                v = mx.concatenate(
+                    [mx.broadcast_to(state.prefix_values, (b, *state.prefix_values.shape[1:])), v],
+                    axis=2,
+                )
+                if state.prefix_padding is not None and bool(mx.any(state.prefix_padding != 0)):
+                    left_padding = mx.broadcast_to(state.prefix_padding, (b,))
+            return kernels.banded_sink_attention(
+                q,
+                k,
+                v,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=left_padding,
+            )
         left_padding = tails = value_codec = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
@@ -1417,7 +1478,12 @@ class Inkling2TextModel(nn.Module):
             )
         window = self.args.sliding_window_size
         return [
-            (None, windows.ArraysCache.adopt(cache[state], window))
+            (
+                None,
+                cache[state]
+                if isinstance(cache[state], windows.EphemeralSlidingCache)
+                else windows.ArraysCache.adopt(cache[state], window),
+            )
             if kv is None
             else (cache[kv], cache[state])
             for kv, state in layout

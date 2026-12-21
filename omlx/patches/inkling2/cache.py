@@ -356,3 +356,60 @@ def visits(cache: list) -> list[tuple]:
             out.append((cache[entry], cache[entry + 1]))
             entry += 2
     return out
+
+
+class SharedPrefixKVCache:
+    """Immutable single-row ``[1, Hk, S_pre, D]`` KV prefix shared zero-copy across a batch."""
+
+    def __init__(
+        self,
+        keys: mx.array,
+        values: mx.array,
+        left_padding: mx.array | None = None,
+    ):
+        self.keys = keys
+        self.values = values
+        self.offset = int(keys.shape[2])
+        self.left_padding = left_padding
+
+    @property
+    def state(self):
+        return (self.keys, self.values)
+
+
+class EphemeralSlidingCache(ArraysCache):
+    """Read-only sliding prefix for one-shot tail scoring; skips growth buffers and writebacks."""
+
+    def __init__(self, prefix_cache: list, window: int, batch_size: int):
+        super().__init__(len(prefix_cache), window=window)
+        self.prefix_keys = prefix_cache[KEYS]
+        self.prefix_values = prefix_cache[VALUES]
+        self.prefix_padding = prefix_cache[PADDING] if len(prefix_cache) > PADDING else None
+        self.cache = [None] * len(prefix_cache)
+        for slot in range(CONV, PADDING):
+            arr = prefix_cache[slot]
+            if arr is not None:
+                self.cache[slot] = mx.broadcast_to(arr, (batch_size, *arr.shape[1:]))
+
+    def __setitem__(self, idx, value):
+        pass
+
+
+class EphemeralConvCache:
+    """Read-only conv prefix for one-shot tail scoring; broadcasts prefix and drops writebacks."""
+
+    def __init__(self, prefix_cache: list, batch_size: int):
+        self.cache = [
+            None if arr is None else mx.broadcast_to(arr, (batch_size, *arr.shape[1:]))
+            for arr in prefix_cache
+        ]
+
+    @property
+    def state(self):
+        return []
+
+    def __getitem__(self, idx):
+        return self.cache[idx]
+
+    def __setitem__(self, idx, value):
+        pass

@@ -1188,6 +1188,129 @@ def nax_banded_sink_attention(
     )
 
 
+def nax_banded_sink_attention_split_prefix(
+    queries: mx.array,
+    prefix_keys: mx.array,
+    prefix_values: mx.array,
+    tail_keys: mx.array,
+    tail_values: mx.array,
+    rel: mx.array,
+    sink: mx.array,
+    *,
+    scale: float,
+    left_padding: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """Full-attention ``nax_banded_sink_attention`` over a zero-copy shared prefix
+    ``[1, Hk, S_pre, 128]`` plus per-lane ``[B, Hk, L, 128]`` tails."""
+    B, H, qL, D = queries.shape
+    Hk, s_pre, DV = prefix_keys.shape[1], prefix_keys.shape[2], prefix_values.shape[3]
+    if (
+        D != 128
+        or DV != 128
+        or queries.dtype not in _METAL_TYPES
+        or qL <= 8
+        or not banded_check_passed(queries.dtype)
+    ):
+        return None
+    s_aligned = (s_pre // _BK) * _BK
+    if s_aligned == 0:
+        k_cat = mx.concatenate(
+            [mx.broadcast_to(prefix_keys, (B, Hk, s_pre, D)), tail_keys], axis=2
+        )
+        v_cat = mx.concatenate(
+            [mx.broadcast_to(prefix_values, (B, Hk, s_pre, DV)), tail_values], axis=2
+        )
+        return _run_banded(
+            queries, k_cat, v_cat, rel, sink, scale, left_padding=left_padding
+        )
+
+    # Invariant: split on a _BK (32-key) boundary so every key tile matches
+    # concatenated attention bit-for-bit across aligned and unaligned prefixes.
+    wn = 2
+    bq = 16 * (_WM // wn)
+    NQ = (qL + bq - 1) // bq
+    NQ_aligned = qL // bq
+    mask = mx.contiguous(rel.astype(queries.dtype))
+    sinks = mx.contiguous(sink.astype(queries.dtype))
+    band = rel.shape[-1]
+    pad_pre = (
+        mx.zeros((B,), dtype=mx.int32)
+        if left_padding is None
+        else left_padding.astype(mx.int32)
+    )
+    pad_pre_bytes = pad_pre.view(mx.uint8)
+    state_size = B * H * NQ * bq * (DV + 2)
+
+    k_pre_b = mx.broadcast_to(prefix_keys[:, :, :s_aligned, :], (B, Hk, s_aligned, D))
+    v_pre_b = mx.broadcast_to(prefix_values[:, :, :s_aligned, :], (B, Hk, s_aligned, DV))
+    NK_pre = s_aligned // _BK
+    edges = _pass_edges(B * H, NK_pre, _BANDED_PASS_KEYS, 0)
+    state = mx.zeros((1,), dtype=mx.float32)
+    for i in range(len(edges) - 1):
+        params = struct.pack(
+            "<6if11i",
+            B, H, D, qL, s_aligned, H // Hk, float(scale),
+            NQ, NK_pre, NQ_aligned, NK_pre,
+            qL - NQ_aligned * bq, 0,
+            s_pre, edges[i], edges[i + 1], band, 0,
+        )
+        p_arr = mx.concatenate([mx.array(memoryview(params), dtype=mx.uint8), pad_pre_bytes])
+        kern = _kernel(
+            queries.dtype, D, DV, False, False, False, True, True, i == 0, False, wn, True, True
+        )
+        _, state = kern(
+            inputs=[queries, k_pre_b, v_pre_b, mask, sinks, state, p_arr],
+            grid=(NQ * _THREADS, H, B),
+            threadgroup=(_THREADS, 1, 1),
+            output_shapes=[(1,), (state_size,)],
+            output_dtypes=[queries.dtype, mx.float32],
+        )
+        if (i + 1) % _BANDED_EVAL_PASSES == 0:
+            mx.async_eval(state)
+
+    rem = s_pre - s_aligned
+    if rem > 0:
+        k_stage2 = mx.concatenate(
+            [mx.broadcast_to(prefix_keys[:, :, s_aligned:s_pre, :], (B, Hk, rem, D)), tail_keys],
+            axis=2,
+        )
+        v_stage2 = mx.concatenate(
+            [mx.broadcast_to(prefix_values[:, :, s_aligned:s_pre, :], (B, Hk, rem, DV)), tail_values],
+            axis=2,
+        )
+        pad_tail = (
+            mx.zeros((B,), dtype=mx.int32)
+            if left_padding is None
+            else mx.maximum(pad_pre - s_aligned, 0)
+        )
+    else:
+        k_stage2, v_stage2 = tail_keys, tail_values
+        pad_tail = mx.zeros((B,), dtype=mx.int32)
+
+    kL_tail = rem + qL
+    NK_tail = (kL_tail + _BK - 1) // _BK
+    NK_tail_aligned = kL_tail // _BK
+    params2 = struct.pack(
+        "<6if11i",
+        B, H, D, qL, kL_tail, H // Hk, float(scale),
+        NQ, NK_tail, NQ_aligned, NK_tail_aligned,
+        qL - NQ_aligned * bq, kL_tail - NK_tail_aligned * _BK,
+        rem, 0, NK_tail, band, 0,
+    )
+    p_arr2 = mx.concatenate([mx.array(memoryview(params2), dtype=mx.uint8), pad_tail.view(mx.uint8)])
+    kern2 = _kernel(
+        queries.dtype, D, DV, False, False, False, True, True, False, True, wn, True, True
+    )
+    out, _ = kern2(
+        inputs=[queries, k_stage2, v_stage2, mask, sinks, state, p_arr2],
+        grid=(NQ * _THREADS, H, B),
+        threadgroup=(_THREADS, 1, 1),
+        output_shapes=[(B, qL, H, DV), (1,)],
+        output_dtypes=[queries.dtype, mx.float32],
+    )
+    return out.transpose(0, 2, 1, 3)
+
+
 def uses_key_passes(queries: mx.array, keys: mx.array) -> bool:
     """True when ``nax_mixed_head_dim_attention`` would split the key range.
 
