@@ -177,11 +177,18 @@ def stacked_linear(
     return None
 
 
+@functools.lru_cache(maxsize=32)
+def _i32_scalar(value: int) -> mx.array:
+    arr = mx.array([value], dtype=mx.int32)
+    mx.eval(arr)
+    return arr
+
+
 def offsets_pair(offset: Any) -> tuple[mx.array, int]:
     if isinstance(offset, mx.array):
         flat = offset.reshape((-1,)).astype(mx.int32)
         return (flat, 0) if flat.size == 1 else (flat, 1)
-    return mx.array([int(offset)], dtype=mx.int32), 0
+    return _i32_scalar(int(offset)), 0
 
 
 def fits_prep_qkv(qkvg: mx.array, head_dim: int, rope: Any, use_rope: bool) -> bool:

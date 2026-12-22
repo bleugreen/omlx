@@ -275,7 +275,6 @@ class Attention(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
-        rope_offset: Optional[Any] = None,
     ) -> mx.array:
         batch, length, _ = x.shape
         stacked = decode_kernels.stacked_linear(
@@ -290,11 +289,7 @@ class Attention(nn.Module):
             if decode_kernels.fits_prep_qkv(
                 qkvg, self.head_dim, self.rope, self.use_rope
             ):
-                offset = (
-                    rope_offset
-                    if rope_offset is not None
-                    else (cache.offset if cache is not None else 0)
-                )
+                offset = cache.offset if cache is not None else 0
                 queries, keys, values = decode_kernels.prep_qkv(
                     qkvg,
                     self.n_heads,
@@ -393,11 +388,8 @@ class DecoderLayer(nn.Module):
         mask: Optional[mx.array],
         cache: Optional[Any],
         next_norm: Optional[CenteredRMSNorm],
-        rope_offset: Optional[Any] = None,
     ) -> tuple[mx.array, Optional[mx.array]]:
-        attn_out = self.self_attn(
-            normed_input, mask=mask, cache=cache, rope_offset=rope_offset
-        )
+        attn_out = self.self_attn(normed_input, mask=mask, cache=cache)
         residual, mlp_input = norm_kernels.norm_add_norm(
             residual,
             attn_out,
@@ -506,24 +498,9 @@ class TextModel(nn.Module):
             attn_in = norm_kernels.norm_add_norm(
                 None, hidden_states, self.layers[0].input_layernorm
             )
-            offsets_memo: dict[int, tuple[mx.array, int]] = {}
-            last_arr = None
-            last_pair = None
             last = len(self.layers) - 1
             for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
                 mask = sliding_mask if layer.is_sliding else full_mask
-                rope_off = None
-                if layer.self_attn.use_rope:
-                    raw = layer_cache.offset if layer_cache is not None else 0
-                    if isinstance(raw, int):
-                        rope_off = offsets_memo.get(raw)
-                        if rope_off is None:
-                            rope_off = offsets_memo[raw] = decode_kernels.offsets_pair(raw)
-                    elif raw is last_arr:
-                        rope_off = last_pair
-                    else:
-                        last_arr = raw
-                        rope_off = last_pair = decode_kernels.offsets_pair(raw)
                 next_norm = (
                     self.layers[index + 1].input_layernorm if index < last else None
                 )
@@ -533,7 +510,6 @@ class TextModel(nn.Module):
                     mask=mask,
                     cache=layer_cache,
                     next_norm=next_norm,
-                    rope_offset=rope_off,
                 )
                 # Invariant: cross-layer norm fusion skips DecoderLayer.__call__,
                 # so report the layer output to DFlash capture hooks directly.
