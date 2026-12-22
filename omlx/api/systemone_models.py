@@ -73,3 +73,11 @@ class SegmentCreateRequest(BaseModel):
     frame: str = "inkling-file-v1"
     keep_tail: bool = False
     codec: str | None = None
+
+
+class SegmentCheckRequest(BaseModel):
+    """Request for ``POST /v1/segments/check``."""
+
+    model: str
+    segments: list[str] = Field(default_factory=list)
+    frame: str = "inkling-file-v1"

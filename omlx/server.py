@@ -190,7 +190,11 @@ from .api.decisions import (
     to_systemone,
 )
 from .api.decisions_models import DecisionRequest
-from .api.systemone_models import SegmentCreateRequest, SystemOneRequest
+from .api.systemone_models import (
+    SegmentCheckRequest,
+    SegmentCreateRequest,
+    SystemOneRequest,
+)
 from .cache.inkling_segments import (
     DEFAULT_SEGMENT_FRAME,
     InklingAdapterRegistry,
@@ -374,6 +378,7 @@ def get_inkling_segment_store() -> InklingSegmentStore:
         cfg = None if pool is None else getattr(pool, "_scheduler_config", None)
         disk_dir = None
         max_bytes = None
+        max_disk_bytes = None
         if cfg is not None:
             ssd_dir = getattr(cfg, "paged_ssd_cache_dir", None)
             if ssd_dir and not getattr(cfg, "hot_cache_only", False):
@@ -381,8 +386,15 @@ def get_inkling_segment_store() -> InklingSegmentStore:
             hot = int(getattr(cfg, "hot_cache_max_size", 0) or 0)
             if hot > 0:
                 max_bytes = hot
+            seg_disk = getattr(cfg, "segment_disk_cache_max_size", None)
+            if seg_disk is not None:
+                max_disk_bytes = int(seg_disk)
+            else:
+                ssd_max = int(getattr(cfg, "paged_ssd_cache_max_size", 0) or 0)
+                if ssd_max > 0:
+                    max_disk_bytes = ssd_max
         _server_state.inkling_segment_store = InklingSegmentStore(
-            max_bytes=max_bytes, disk_dir=disk_dir
+            max_bytes=max_bytes, disk_dir=disk_dir, max_disk_bytes=max_disk_bytes
         )
     return _server_state.inkling_segment_store
 
@@ -4744,6 +4756,34 @@ async def create_segment(
             "tokens": seg.tokens,
             "bytes": seg.kv_bytes,
             "built": built,
+            "codec": seg.codec,
+            "frame": seg.frame,
+        }
+    finally:
+        await lease.release()
+
+
+@app.post("/v1/segments/check")
+async def check_segments(
+    request: SegmentCheckRequest,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Check which segment IDs are warm in RAM or on SSD without loading tensors."""
+    lease = _LLMEngineLease()
+    try:
+        engine = await get_engine_for_model(request.model, lease=lease)
+        _require_inkling_model(engine, "KV segments require an Inkling 2 model.")
+        model_key = _serving_model_id(lease, request.model)
+        store = get_inkling_segment_store()
+        segment_ids = [str(s) for s in request.segments]
+        missing = store.missing_segments(model_key, segment_ids, request.frame)
+        missing_set = set(missing)
+        present = [s for s in segment_ids if s not in missing_set]
+        return {
+            "present": present,
+            "missing": missing,
+            "hits": len(present),
+            "total": len(segment_ids),
         }
     finally:
         await lease.release()
@@ -4883,30 +4923,45 @@ async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest
         missing = store.missing_segments(model_key, segment_ids, request.segment_frame)
         if missing:
             return JSONResponse(status_code=409, content={"missing": missing})
+        adapter_paths = (
+            _resolve_inkling_adapters({request.adapter})
+            if request.adapter is not None
+            else {}
+        )
+        registry = get_inkling_adapter_registry() if adapter_paths else None
         messages = [
             {"role": m.role, "content": m.content if m.content is not None else ""}
             for m in request.messages
         ]
         start_time = time.perf_counter()
         loop = asyncio.get_running_loop()
-        try:
-            result = await loop.run_in_executor(
-                get_mlx_executor(),
-                lambda: store.generate_segments(
-                    model,
-                    engine.tokenizer,
-                    model_key,
-                    segment_ids,
-                    messages,
-                    frame=request.segment_frame,
-                    max_tokens=request.max_tokens or 512,
-                    temperature=0.0 if request.temperature is None else float(request.temperature),
-                    top_p=1.0 if request.top_p is None else float(request.top_p),
-                    stop=request.stop,
-                ),
+
+        def _run():
+            adapter_obj = (
+                registry.get(model, model_key, request.adapter, adapter_paths[request.adapter])
+                if request.adapter is not None and registry is not None
+                else None
             )
+            return store.generate_segments(
+                model,
+                engine.tokenizer,
+                model_key,
+                segment_ids,
+                messages,
+                frame=request.segment_frame,
+                max_tokens=request.max_tokens or 512,
+                temperature=0.0 if request.temperature is None else float(request.temperature),
+                top_p=1.0 if request.top_p is None else float(request.top_p),
+                stop=request.stop,
+                adapter=adapter_obj,
+            )
+
+        try:
+            result = await loop.run_in_executor(get_mlx_executor(), _run)
         except SegmentMissingError as e:
             return JSONResponse(status_code=409, content={"missing": e.missing})
+        except (AdapterError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         elapsed = time.perf_counter() - start_time
         get_server_metrics().record_request_complete(
             prompt_tokens=result["prompt_tokens"],

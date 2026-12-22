@@ -486,8 +486,13 @@ def serve_command(args):
         paged_ssd_cache_dir = scheduler_config.paged_ssd_cache_dir
         if paged_ssd_cache_dir:
             cache_max_size_bytes = scheduler_config.paged_ssd_cache_max_size
+            if getattr(args, "segment_disk_cache_max_size", None):
+                scheduler_config.segment_disk_cache_max_size = parse_size(
+                    args.segment_disk_cache_max_size
+                )
         else:
             scheduler_config.paged_ssd_cache_max_size = 0
+            scheduler_config.segment_disk_cache_max_size = 0
             cache_max_size_bytes = 0
 
         # Hot cache: CLI arg > settings
@@ -1387,6 +1392,12 @@ Example directory structure:
         type=str,
         default=None,
         help="Maximum paged SSD cache size (e.g., '100GB', '50GB'). Default: 100GB",
+    )
+    serve_parser.add_argument(
+        "--segment-disk-cache-max-size",
+        type=str,
+        default=None,
+        help="Maximum on-disk Inkling segment store size (e.g., '20GB'). Defaults to --paged-ssd-cache-max-size.",
     )
     serve_parser.add_argument(
         "--hot-cache-max-size",

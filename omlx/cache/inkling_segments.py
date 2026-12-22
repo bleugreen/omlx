@@ -931,7 +931,7 @@ def score_shared_prefix_tails(
     lm_rows = (
         _lm_head_rows(inner.lm_head, opt).astype(mx.float32) if use_hidden else None
     )
-    can_share = _cache_batch_size(base_cache) == 1
+    can_share = use_hidden and _cache_batch_size(base_cache) == 1
     order = sorted(range(len(tails)), key=lambda i: len(tails[i]))
     batches = (
         _pack_tail_batches(tails, order, max_batch, token_budget)
@@ -1008,6 +1008,7 @@ class InklingSegmentStore:
         max_bytes: int | None = None,
         disk_dir: str | Path | None = None,
         codec: str = DEFAULT_SEGMENT_CODEC,
+        max_disk_bytes: int | None = None,
     ):
         if codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported Inkling segment codec: {codec!r}")
@@ -1015,18 +1016,26 @@ class InklingSegmentStore:
         self.max_bytes = (
             _default_store_bytes() if max_bytes is None else max(0, int(max_bytes))
         )
+        self.max_disk_bytes = (
+            None if max_disk_bytes is None else max(0, int(max_disk_bytes))
+        )
         self.disk_dir = Path(disk_dir) if disk_dir else None
         if self.disk_dir is not None:
             self.disk_dir.mkdir(parents=True, exist_ok=True)
         self.nbytes = 0
+        self.disk_bytes = 0
+        self.disk_evictions = 0
         self.hits = 0
         self.misses = 0
         self._segments: OrderedDict[str, InklingSegment] = OrderedDict()
+        self._disk_entries: OrderedDict[str, int] = OrderedDict()
         self._sinks: dict[tuple[str, str], tuple[int, list]] = {}
         self._mounted_prefixes: OrderedDict[
             tuple[str, tuple[str, ...], str, int], tuple[list, int, int]
         ] = OrderedDict()
         self._lock = threading.Lock()
+        if self.disk_dir is not None:
+            self._scan_disk_entries()
 
     def __len__(self) -> int:
         with self._lock:
@@ -1054,11 +1063,78 @@ class InklingSegmentStore:
             disk_dir / f"{segment_id}.json",
         )
 
-    def _save_to_disk(self, seg: InklingSegment) -> None:
+    def _scan_disk_entries(self) -> None:
         if self.disk_dir is None:
+            return
+        found: list[tuple[float, str, int]] = []
+        for meta_path in self.disk_dir.glob("*.json"):
+            if meta_path.name.startswith("."):
+                continue
+            seg_id = meta_path.stem
+            weights_path = self.disk_dir / f"{seg_id}.safetensors"
+            if not weights_path.is_file():
+                continue
+            try:
+                w_st = weights_path.stat()
+                m_st = meta_path.stat()
+            except OSError:
+                continue
+            found.append((max(w_st.st_mtime, m_st.st_mtime), seg_id, w_st.st_size + m_st.st_size))
+        found.sort(key=lambda item: item[0])
+        to_unlink: list[tuple[Path, Path]] = []
+        with self._lock:
+            self._disk_entries.clear()
+            self.disk_bytes = 0
+            for _, seg_id, size in found:
+                self._disk_entries[seg_id] = size
+                self.disk_bytes += size
+            to_unlink = self._evict_disk_locked(0)
+        for w_path, m_path in to_unlink:
+            w_path.unlink(missing_ok=True)
+            m_path.unlink(missing_ok=True)
+
+    def _evict_disk_locked(
+        self, incoming_bytes: int, protected: str | None = None
+    ) -> list[tuple[Path, Path]]:
+        if self.disk_dir is None or self.max_disk_bytes is None:
+            return []
+        to_unlink: list[tuple[Path, Path]] = []
+        while (
+            self._disk_entries
+            and self.disk_bytes + incoming_bytes > self.max_disk_bytes
+        ):
+            victim_id = None
+            for candidate_id in self._disk_entries:
+                if candidate_id != protected:
+                    victim_id = candidate_id
+                    break
+            if victim_id is None:
+                break
+            victim_bytes = self._disk_entries.pop(victim_id)
+            self.disk_bytes -= victim_bytes
+            self.disk_evictions += 1
+            to_unlink.append(self._disk_paths(self.disk_dir, victim_id))
+        return to_unlink
+
+    def _touch_disk_entry(self, segment_id: str, *, update_mtime: bool = False) -> None:
+        if self.disk_dir is None:
+            return
+        with self._lock:
+            if segment_id in self._disk_entries:
+                self._disk_entries.move_to_end(segment_id)
+        if update_mtime:
+            _, meta_path = self._disk_paths(self.disk_dir, segment_id)
+            try:
+                os.utime(meta_path, None)
+            except OSError:
+                pass
+
+    def _save_to_disk(self, seg: InklingSegment) -> None:
+        if self.disk_dir is None or self.max_disk_bytes == 0:
             return
         weights_path, meta_path = self._disk_paths(self.disk_dir, seg.segment_id)
         if weights_path.is_file() and meta_path.is_file():
+            self._touch_disk_entry(seg.segment_id, update_mtime=True)
             return
         arrays: dict[str, mx.array] = {
             "tail_ids": mx.array(seg.tail_ids, dtype=mx.int32)
@@ -1070,7 +1146,6 @@ class InklingSegmentStore:
                 arrays[f"v.{kv_idx}.{part_idx}"] = arr
         tmp_weights = weights_path.with_name(f".{seg.segment_id}.tmp.safetensors")
         mx.save_safetensors(str(tmp_weights), arrays)
-        os.replace(tmp_weights, weights_path)
         meta = {
             "segment_id": seg.segment_id,
             "model_key": seg.model_key,
@@ -1086,7 +1161,27 @@ class InklingSegmentStore:
         }
         tmp_meta = meta_path.with_suffix(".json.tmp")
         tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+        entry_bytes = tmp_weights.stat().st_size + tmp_meta.stat().st_size
+        if self.max_disk_bytes is not None and entry_bytes > self.max_disk_bytes:
+            tmp_weights.unlink(missing_ok=True)
+            tmp_meta.unlink(missing_ok=True)
+            return
+        with self._lock:
+            old_bytes = self._disk_entries.pop(seg.segment_id, 0)
+            if old_bytes:
+                self.disk_bytes -= old_bytes
+            to_unlink = self._evict_disk_locked(entry_bytes, protected=seg.segment_id)
+        for w_path, m_path in to_unlink:
+            w_path.unlink(missing_ok=True)
+            m_path.unlink(missing_ok=True)
+        os.replace(tmp_weights, weights_path)
         os.replace(tmp_meta, meta_path)
+        with self._lock:
+            prev = self._disk_entries.pop(seg.segment_id, 0)
+            if prev:
+                self.disk_bytes -= prev
+            self._disk_entries[seg.segment_id] = entry_bytes
+            self.disk_bytes += entry_bytes
 
     def _load_from_disk(self, segment_id: str) -> InklingSegment | None:
         if self.disk_dir is None:
@@ -1094,7 +1189,10 @@ class InklingSegmentStore:
         weights_path, meta_path = self._disk_paths(self.disk_dir, segment_id)
         if not (weights_path.is_file() and meta_path.is_file()):
             return None
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
         codec = str(meta.get("codec", CODEC_AFFINE4_G64))
         if codec not in _SUPPORTED_CODECS:
             return None
@@ -1121,6 +1219,7 @@ class InklingSegmentStore:
             global_kv[int(kv_idx)] = (qk, qv)
             kv_bytes += sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
         tail_ids = np.asarray(arrays["tail_ids"].tolist(), dtype=np.int32)
+        self._touch_disk_entry(segment_id, update_mtime=True)
         return InklingSegment(
             segment_id=meta["segment_id"],
             model_key=meta["model_key"],
@@ -1177,7 +1276,10 @@ class InklingSegmentStore:
         weights_path, meta_path = self._disk_paths(self.disk_dir, segment_id)
         if not (weights_path.is_file() and meta_path.is_file()):
             return False
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
         codec = str(meta.get("codec", CODEC_AFFINE4_G64))
         return (
             codec in _SUPPORTED_CODECS
@@ -1202,6 +1304,8 @@ class InklingSegmentStore:
             seg = self._segments.get(segment_id)
             if seg is not None:
                 self._segments.move_to_end(segment_id)
+                if segment_id in self._disk_entries:
+                    self._disk_entries.move_to_end(segment_id)
                 self.hits += 1
                 return seg
         loaded = self._load_from_disk(segment_id)
@@ -1989,8 +2093,10 @@ class InklingSegmentStore:
             pos += len(ids)
 
         can_share = (
-            slot_cache_rows is None or len(set(slot_cache_rows)) == 1
-        ) and _cache_batch_size(base_cache) == 1
+            use_hidden
+            and (slot_cache_rows is None or len(set(slot_cache_rows)) == 1)
+            and _cache_batch_size(base_cache) == 1
+        )
         if can_share:
             batches = _pack_tail_batches(
                 tails, order, _MAX_SHARED_TAIL_BATCH, _SHARED_TAIL_TOKEN_BUDGET
@@ -2057,6 +2163,9 @@ class InklingSegmentStore:
         temperature: float = 0.0,
         top_p: float = 1.0,
         stop: list[str] | None = None,
+        adapter: ResidentInklingAdapter | None = None,
+        separators: bool = False,
+        replay_tokens: int = 0,
     ) -> dict[str, Any]:
         """Generate a chat completion over stitched Inkling 2 segments."""
         inner = _unwrap_inkling(model)
@@ -2068,27 +2177,34 @@ class InklingSegmentStore:
             segment_ids,
             frame=frame,
             trailing_tokens=len(tail_ids),
+            separators=separators,
+            replay_tokens=replay_tokens,
         )
-        logits = _prefill_tokens(inner, reprefill_ids + tail_ids, cache)
+        # Invariant: mounted segments and sliding-window reprefill run under W_0;
+        # optional suffix aLoRA activates only on the chat tail and decode tokens.
+        if reprefill_ids:
+            _prefill_tokens(inner, reprefill_ids, cache)
 
         stops = _stop_token_ids(tokenizer)
         stop_strings = [s for s in (stop or []) if s]
         generated: list[int] = []
         finish_reason = "length"
-        for _ in range(max(1, int(max_tokens))):
-            token_id = _sample_next_token(logits, temperature, top_p)
-            if token_id in stops:
-                finish_reason = "stop"
-                break
-            generated.append(token_id)
-            if stop_strings and any(
-                s in tokenizer.decode(generated, skip_special_tokens=True)
-                for s in stop_strings
-            ):
-                finish_reason = "stop"
-                break
-            logits = inner(mx.array([[token_id]], dtype=mx.int32), cache=cache)[:, -1, :]
-            mx.eval(logits, [c.state for c in cache])
+        with active_inkling_adapter(inner, adapter):
+            logits = _prefill_tokens(inner, tail_ids, cache)
+            for _ in range(max(1, int(max_tokens))):
+                token_id = _sample_next_token(logits, temperature, top_p)
+                if token_id in stops:
+                    finish_reason = "stop"
+                    break
+                generated.append(token_id)
+                if stop_strings and any(
+                    s in tokenizer.decode(generated, skip_special_tokens=True)
+                    for s in stop_strings
+                ):
+                    finish_reason = "stop"
+                    break
+                logits = inner(mx.array([[token_id]], dtype=mx.int32), cache=cache)[:, -1, :]
+                mx.eval(logits, [c.state for c in cache])
 
         text = tokenizer.decode(generated, skip_special_tokens=True) if generated else ""
         for s in stop_strings:
@@ -2104,12 +2220,16 @@ class InklingSegmentStore:
             "finish_reason": finish_reason,
         }
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, int | None]:
         with self._lock:
             return {
                 "segments": len(self._segments),
                 "bytes": self.nbytes,
                 "max_bytes": self.max_bytes,
+                "disk_segments": len(self._disk_entries),
+                "disk_bytes": self.disk_bytes,
+                "max_disk_bytes": self.max_disk_bytes,
+                "disk_evictions": self.disk_evictions,
                 "hits": self.hits,
                 "misses": self.misses,
             }

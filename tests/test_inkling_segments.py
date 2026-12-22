@@ -1435,3 +1435,306 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
     mx.eval(loss, grads)
     assert np.isfinite(float(loss.item()))
     assert all(float(mx.max(mx.abs(gb)).item()) > 0.0 for lg in grads.values() for _, gb in lg.values())
+
+
+def test_segment_disk_lru_eviction_and_restart_trim(tmp_path):
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+
+    probe_dir = tmp_path / "probe"
+    probe = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=probe_dir)
+    s_probe, _ = probe.build_segment(
+        model, tok, "inkling-test", "p.rs", "pub fn probe() -> i32 { 1 }"
+    )
+    one_entry_bytes = probe.stats()["disk_bytes"]
+    assert one_entry_bytes > 0
+
+    lru_dir = tmp_path / "lru"
+    store = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=lru_dir,
+        max_disk_bytes=int(one_entry_bytes * 2.5),
+    )
+    sa, _ = store.build_segment(
+        model, tok, "inkling-test", "a.rs", "pub fn alpha() -> i32 { 1 }"
+    )
+    sb, _ = store.build_segment(
+        model, tok, "inkling-test", "b.rs", "pub fn beta_() -> i32 { 2 }"
+    )
+    assert store.stats()["disk_segments"] == 2
+    assert store.stats()["disk_evictions"] == 0
+
+    # Touch A so B is the LRU victim on disk when C arrives.
+    assert store.get(sa.segment_id) is not None
+    sc, _ = store.build_segment(
+        model, tok, "inkling-test", "c.rs", "pub fn gamma() -> i32 { 3 }"
+    )
+    st = store.stats()
+    assert st["disk_segments"] == 2
+    assert st["disk_evictions"] == 1
+    assert st["disk_bytes"] <= st["max_disk_bytes"]
+    assert (lru_dir / f"{sa.segment_id}.safetensors").is_file()
+    assert (lru_dir / f"{sc.segment_id}.safetensors").is_file()
+    assert not (lru_dir / f"{sb.segment_id}.safetensors").exists()
+    assert not (lru_dir / f"{sb.segment_id}.json").exists()
+
+    # Re-opening with a tighter cap trims oldest on-disk entries at startup.
+    tight = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=lru_dir,
+        max_disk_bytes=int(one_entry_bytes * 1.4),
+    )
+    assert tight.stats()["disk_segments"] == 1
+    assert tight.stats()["disk_bytes"] <= tight.stats()["max_disk_bytes"]
+    assert tight.stats()["disk_evictions"] == 1
+
+    # max_disk_bytes=0 disables disk writes cleanly.
+    zero_dir = tmp_path / "zero"
+    zero_store = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024, disk_dir=zero_dir, max_disk_bytes=0
+    )
+    zero_store.build_segment(
+        model, tok, "inkling-test", "z.rs", "pub fn zero() -> i32 { 0 }"
+    )
+    assert list(zero_dir.iterdir()) == []
+    assert zero_store.stats()["disk_segments"] == 0
+
+
+def test_segments_check_endpoint_and_chat_adapter(monkeypatch, tmp_path):
+    mx.random.seed(7)
+    text_args = TextArgs(
+        hidden_size=128,
+        num_hidden_layers=4,
+        vocab_size=128,
+        unpadded_vocab_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=128,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=8,
+        local_layer_ids=[0, 2],
+        sconv_kernel_size=2,
+        n_layers_per_attn_res_block=2,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        intermediate_size=64,
+        expert_formats=["nvfp4"] * 4,
+    )
+    body = Inkling2TextModel(text_args)
+    lm_head = nn.Linear(128, 128, bias=False)
+    mx.eval(body.parameters(), lm_head.parameters())
+
+    class _InklingWrapper:
+        def __init__(self):
+            self.args = SimpleNamespace(text=text_args)
+            self.model = body
+            self.layers = body.layers
+            self.lm_head = lm_head
+            self._softcap = 30.0
+
+        def make_cache(self):
+            cache = []
+            for kv_idx, _ in body.cache_layout():
+                if kv_idx is None:
+                    cache.append(inkling_cache.ArraysCache(window=8))
+                else:
+                    cache.append(KVCache())
+                    cache.append(ArraysCache(4))
+            return cache
+
+        def restore_cache(self, cache):
+            return cache
+
+        def __call__(self, inputs, cache=None):
+            return lm_head(body(inputs, cache, None, capture={}))
+
+    model = _InklingWrapper()
+    tok = _TinyInklingTokenizer()
+
+    adapter_dir = tmp_path / "test-alora"
+    lora_params = init_inkling_alora(model, global_rank=2, swa_rank=2, seed=5)
+    for idx in lora_params:
+        for name, (a, b) in lora_params[idx].items():
+            lora_params[idx][name] = (a, mx.full(b.shape, 0.5, dtype=b.dtype))
+    export_inkling_peft_adapter(lora_params, adapter_dir)
+
+    class _FakeEngine(BaseEngine):
+        def __init__(self, m, t):
+            self.model = m
+            self._model = m
+            self._tokenizer = t
+
+        @property
+        def model_name(self) -> str:
+            return "inkling-loop"
+
+        @property
+        def tokenizer(self):
+            return self._tokenizer
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        @property
+        def model_type(self) -> str:
+            return "inkling2_loop"
+
+        def get_stats(self):
+            return {}
+
+        def get_cache_stats(self):
+            return {}
+
+        def get_model_info(self):
+            return {}
+
+    engine = _FakeEngine(model, tok)
+
+    class _FakePool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(engine_type="llm")
+
+        async def get_engine(self, model_id, _lease=False):
+            del model_id, _lease
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+        def lora_adapters(self):
+            return {"test-alora": str(adapter_dir)}
+
+        def discover_models(self):
+            return None
+
+    disk_dir = tmp_path / "segs"
+    store = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024, disk_dir=disk_dir, max_disk_bytes=32 * 1024 * 1024
+    )
+    monkeypatch.setattr(server._server_state, "engine_pool", _FakePool())
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", store)
+    monkeypatch.setattr(
+        server._server_state, "inkling_adapter_registry", InklingAdapterRegistry()
+    )
+    monkeypatch.setattr(server._server_state, "api_key", None)
+
+    client = TestClient(server.app)
+
+    r_seg = client.post(
+        "/v1/segments",
+        json={
+            "model": "inkling-loop",
+            "path": "src/lib.rs",
+            "content": "pub fn answer() -> i32 { 42 }",
+            "frame": "custom-frame-v1",
+            "codec": CODEC_AFFINE4_G64,
+        },
+    )
+    assert r_seg.status_code == 200
+    seg_data = r_seg.json()
+    seg_id = seg_data["segment"]
+    assert seg_data["codec"] == CODEC_AFFINE4_G64
+    assert seg_data["frame"] == "custom-frame-v1"
+
+    # Simulate restart with cold RAM store backed by same SSD directory.
+    cold_store = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024, disk_dir=disk_dir, max_disk_bytes=32 * 1024 * 1024
+    )
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", cold_store)
+
+    r_chk = client.post(
+        "/v1/segments/check",
+        json={
+            "model": "inkling-loop",
+            "segments": [seg_id, "missing-seg"],
+            "frame": "custom-frame-v1",
+        },
+    )
+    assert r_chk.status_code == 200
+    chk = r_chk.json()
+    assert chk == {
+        "present": [seg_id],
+        "missing": ["missing-seg"],
+        "hits": 1,
+        "total": 2,
+    }
+    # Check must not fault SSD tensors into RAM.
+    assert len(cold_store) == 0
+
+    # Wrong frame reports missing.
+    r_wrong = client.post(
+        "/v1/segments/check",
+        json={"model": "inkling-loop", "segments": [seg_id], "frame": "other-frame"},
+    )
+    assert r_wrong.status_code == 200
+    assert r_wrong.json()["missing"] == [seg_id]
+
+    # Chat completions with segments + optional adapter activates the resident aLoRA.
+    r_base = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "inkling-loop",
+            "segments": [seg_id],
+            "segment_frame": "custom-frame-v1",
+            "messages": [{"role": "user", "content": "What does answer return?"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+        },
+    )
+    assert r_base.status_code == 200
+    r_adapted = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "inkling-loop",
+            "segments": [seg_id],
+            "segment_frame": "custom-frame-v1",
+            "adapter": "test-alora",
+            "messages": [{"role": "user", "content": "What does answer return?"}],
+            "max_tokens": 6,
+            "temperature": 0.0,
+        },
+    )
+    assert r_adapted.status_code == 200
+    assert r_adapted.json()["choices"][0]["message"]["content"] != (
+        r_base.json()["choices"][0]["message"]["content"]
+    )
+
+    r_bad_adapter = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "inkling-loop",
+            "segments": [seg_id],
+            "segment_frame": "custom-frame-v1",
+            "adapter": "does-not-exist",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 4,
+        },
+    )
+    assert r_bad_adapter.status_code == 404
