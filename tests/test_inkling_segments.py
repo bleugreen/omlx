@@ -1738,3 +1738,207 @@ def test_segments_check_endpoint_and_chat_adapter(monkeypatch, tmp_path):
         },
     )
     assert r_bad_adapter.status_code == 404
+
+
+def test_muse_glimmer_nope_segment_store_rht_decide_and_chat(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from mlx.utils import tree_map
+
+    from omlx import server
+    from omlx.cache.inkling_segments import (
+        CODEC_RHT_LM_K3V2,
+        InklingAdapterRegistry,
+        InklingSegmentStore,
+        _global_kv_indices,
+        is_inkling_model,
+    )
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    mx.random.seed(31)
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=128,
+        max_position_embeddings=256,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[500000.0, 0],
+    )
+    lm = LanguageModel(cfg)
+    lm.update(tree_map(lambda a: a.astype(mx.bfloat16), lm.parameters()))
+    mx.eval(lm.parameters())
+    vlm_wrap = SimpleNamespace(language_model=lm)
+    assert is_inkling_model(lm)
+    assert is_inkling_model(vlm_wrap)
+    assert _global_kv_indices(lm) == [1]
+
+    class _GlimmerTok(_TinyInklingTokenizer):
+        chat_template = "glimmer"
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            reasoning_effort="xhigh",
+        ):
+            if reasoning_effort == "none":
+                raise ValueError("Unsupported reasoning_effort: none")
+            out = ""
+            for m in messages:
+                out += f"<|start|>{m['role']}<|message|>{m['content']}<|eot|>"
+            if continue_final_message and out.endswith("<|eot|>"):
+                out = out[: -len("<|eot|>")]
+            if add_generation_prompt:
+                out += "<|start|>assistant"
+            return out
+
+    tok = _GlimmerTok()
+    disk_dir = tmp_path / "glimmer_segs"
+    store = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=disk_dir,
+        codec=CODEC_RHT_LM_K3V2,
+        max_disk_bytes=32 * 1024 * 1024,
+    )
+
+    seg_a, built_a = store.build_segment(
+        vlm_wrap, tok, "glimmer-30b", "src/auth.rs", "pub const SALT: u32 = 7;", keep_tail=True
+    )
+    assert built_a and seg_a.codec == CODEC_RHT_LM_K3V2 and list(seg_a.global_kv) == [1]
+    assert seg_a.tail is not None and seg_a.tail[0][0] == "rotating"
+
+    batch_out = store.build_segments(
+        vlm_wrap,
+        tok,
+        "glimmer-30b",
+        [
+            ("src/auth.rs", "pub const SALT: u32 = 7;"),
+            ("src/router.rs", "pub const RETRY: u32 = 375;"),
+        ],
+    )
+    assert [b for _, b in batch_out] == [False, True]
+    seg_b = batch_out[1][0]
+
+    # Cold store reloads from disk and passes /v1/segments/check + /v1/systemone + /v1/chat/completions.
+    cold_store = InklingSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=disk_dir,
+        codec=CODEC_RHT_LM_K3V2,
+        max_disk_bytes=32 * 1024 * 1024,
+    )
+    from omlx.engine.base import BaseEngine
+
+    class _FakeGlimmerEngine(BaseEngine):
+        def __init__(self, vlm_model, tokenizer):
+            self._vlm_model = vlm_model
+            self._tok = tokenizer
+
+        @property
+        def model_name(self) -> str:
+            return "glimmer-30b"
+
+        @property
+        def model_type(self) -> str:
+            return "vlm"
+
+        @property
+        def tokenizer(self):
+            return self._tok
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def get_stats(self):
+            return {}
+
+        def get_cache_stats(self):
+            return {}
+
+        def get_model_info(self):
+            return {}
+
+    engine = _FakeGlimmerEngine(vlm_wrap, tok)
+
+    class _Pool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(engine_type="vlm")
+
+        async def get_engine(self, model_id, **kwargs):
+            del model_id, kwargs
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+    monkeypatch.setattr(server._server_state, "engine_pool", _Pool())
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", cold_store)
+    monkeypatch.setattr(
+        server._server_state, "inkling_adapter_registry", InklingAdapterRegistry()
+    )
+    monkeypatch.setattr(server._server_state, "api_key", None)
+
+    client = TestClient(server.app)
+    r_chk = client.post(
+        "/v1/segments/check",
+        json={"model": "glimmer-30b", "segments": [seg_a.segment_id, seg_b.segment_id]},
+    )
+    assert r_chk.status_code == 200 and r_chk.json()["hits"] == 2
+
+    r_dec = client.post(
+        "/v1/systemone",
+        json={
+            "model": "glimmer-30b",
+            "state": {"segments": [seg_a.segment_id, seg_b.segment_id]},
+            "questions": {"ok": {"type": "noul", "instructions": "Valid?"}},
+        },
+    )
+    assert r_dec.status_code == 200
+    assert r_dec.json()["usage"]["cached_tokens"] > 0
+
+    r_chat = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "glimmer-30b",
+            "segments": [seg_a.segment_id, seg_b.segment_id],
+            "messages": [{"role": "user", "content": "Summarize."}],
+            "max_tokens": 5,
+            "temperature": 0.0,
+        },
+    )
+    assert r_chat.status_code == 200
+    assert r_chat.json()["usage"]["prompt_tokens"] > 0

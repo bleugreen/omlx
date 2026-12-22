@@ -4730,7 +4730,7 @@ async def create_segment(
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model = _require_inkling_model(
-            engine, "KV segments require an Inkling 2 model."
+            engine, "KV segments require an Inkling 2 or Muse Glimmer model."
         )
         model_key = _serving_model_id(lease, request.model)
         store = get_inkling_segment_store()
@@ -4772,7 +4772,9 @@ async def check_segments(
     lease = _LLMEngineLease()
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
-        _require_inkling_model(engine, "KV segments require an Inkling 2 model.")
+        _require_inkling_model(
+            engine, "KV segments require an Inkling 2 or Muse Glimmer model."
+        )
         model_key = _serving_model_id(lease, request.model)
         store = get_inkling_segment_store()
         segment_ids = [str(s) for s in request.segments]
@@ -4799,7 +4801,8 @@ async def _inkling_segment_decisions(
 ):
     engine = await get_engine_for_model(request.model, lease=lease)
     model = _require_inkling_model(
-        engine, "Mounted segments and dynamic aLoRA adapters require an Inkling 2 model."
+        engine,
+        "Mounted segments and dynamic aLoRA adapters require an Inkling 2 or Muse Glimmer model.",
     )
     model_key = _serving_model_id(lease, request.model)
     has_segments = _is_segment_state(request.state)
@@ -4915,7 +4918,7 @@ async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model = _require_inkling_model(
-            engine, "Mounted segments require an Inkling 2 model."
+            engine, "Mounted segments require an Inkling 2 or Muse Glimmer model."
         )
         model_key = _serving_model_id(lease, request.model)
         store = get_inkling_segment_store()

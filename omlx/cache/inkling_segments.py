@@ -95,21 +95,38 @@ class SegmentMissingError(KeyError):
         super().__init__(f"missing segments: {', '.join(self.missing)}")
 
 
+def _is_muse_glimmer_model(inner: Any) -> bool:
+    model_type = getattr(inner, "model_type", None) or getattr(
+        getattr(inner, "args", None), "model_type", None
+    )
+    return (
+        model_type in ("muse_glimmer", "muse_glimmer_text")
+        and hasattr(inner, "layers")
+        and hasattr(inner, "make_cache")
+    )
+
+
 def _unwrap_inkling(model: Any) -> Any:
+    if hasattr(model, "_vlm_model") and model._vlm_model is not None:
+        model = model._vlm_model
     if hasattr(model, "restore_cache") and hasattr(
         getattr(model, "model", None), "cache_layout"
     ):
         return model
-    if hasattr(model, "language_model") and hasattr(
-        model.language_model, "restore_cache"
-    ):
-        return model.language_model
+    if _is_muse_glimmer_model(model):
+        return model
+    lm = getattr(model, "language_model", None)
+    if lm is not None:
+        if hasattr(lm, "restore_cache") or _is_muse_glimmer_model(lm):
+            return lm
     return model
 
 
 def is_inkling_model(model: Any) -> bool:
-    """Return True when ``model`` exposes Inkling 2's NoPE cache layout."""
+    """Return True when ``model`` exposes NoPE global KV layers (Inkling 2 or Muse Glimmer)."""
     inner = _unwrap_inkling(model)
+    if _is_muse_glimmer_model(inner):
+        return bool(_global_kv_indices(inner))
     body = getattr(inner, "model", None)
     return (
         body is not None
@@ -130,11 +147,41 @@ def _default_store_bytes() -> int:
 def _sliding_window_size(inner: Any) -> int:
     args = getattr(inner, "args", None)
     text_args = getattr(args, "text", args)
-    return int(getattr(text_args, "sliding_window_size", 1024))
+    size = getattr(text_args, "sliding_window_size", None)
+    if size is None:
+        size = getattr(text_args, "sliding_window", 1024)
+    return int(size)
 
 
 def _global_kv_indices(inner: Any) -> list[int]:
-    return [kv_idx for kv_idx, _ in inner.model.cache_layout() if kv_idx is not None]
+    body = getattr(inner, "model", None)
+    if body is not None and hasattr(body, "cache_layout"):
+        return [kv_idx for kv_idx, _ in body.cache_layout() if kv_idx is not None]
+    if _is_muse_glimmer_model(inner):
+        return [
+            idx
+            for idx, layer in enumerate(inner.layers)
+            if not getattr(layer, "is_sliding", False)
+            and not getattr(getattr(layer, "self_attn", None), "use_rope", False)
+        ]
+    return []
+
+
+def _restore_cache(inner: Any, cache: list) -> None:
+    if hasattr(inner, "restore_cache"):
+        inner.restore_cache(cache)
+
+
+def _is_rotating_cache(entry: Any) -> bool:
+    return (
+        hasattr(entry, "max_size")
+        and hasattr(entry, "keys")
+        and hasattr(entry, "offset")
+    )
+
+
+def _extract_logits(out: Any) -> mx.array:
+    return out.logits if hasattr(out, "logits") else out
 
 
 def _stitch_separator_ids(tokenizer: Any, index: int, seg: InklingSegment) -> list[int]:
@@ -258,7 +305,7 @@ def _append_global_kv(
         c.keys, c.values, c.offset = k, v, c.offset + mount_len
         to_eval.extend((k, v))
     mx.eval(to_eval)
-    inner.restore_cache(cache)
+    _restore_cache(inner, cache)
     return mount_len
 
 
@@ -274,14 +321,39 @@ def _has_chat_template(tokenizer: Any) -> bool:
     return True
 
 
+def _apply_chat_template(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    *,
+    add_generation_prompt: bool = False,
+    continue_final_message: bool = False,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": add_generation_prompt,
+    }
+    if continue_final_message:
+        kwargs["continue_final_message"] = True
+    for effort in ("none", "low", None):
+        try:
+            if effort is not None:
+                return tokenizer.apply_chat_template(
+                    messages, reasoning_effort=effort, **kwargs
+                )
+            return tokenizer.apply_chat_template(messages, **kwargs)
+        except Exception:
+            if effort is None:
+                raise
+    raise RuntimeError("unreachable")
+
+
 def _sink_prefix_ids(tokenizer: Any) -> list[int]:
     if not _has_chat_template(tokenizer):
         return list(tokenizer.encode("Reference files:\n", add_special_tokens=False))
-    rendered = tokenizer.apply_chat_template(
+    rendered = _apply_chat_template(
+        tokenizer,
         [{"role": "user", "content": f"Reference files:\n{_SENTINEL}"}],
-        tokenize=False,
         add_generation_prompt=False,
-        reasoning_effort="none",
     )
     return list(
         tokenizer.encode(rendered.split(_SENTINEL, 1)[0], add_special_tokens=False)
@@ -297,7 +369,8 @@ def _question_tail_ids(tokenizer: Any, question_text: str) -> list[int]:
                 f"\n\n{question_text}\n{ANSWER_PREFIX}", add_special_tokens=False
             )
         )
-    rendered = tokenizer.apply_chat_template(
+    rendered = _apply_chat_template(
+        tokenizer,
         [
             {
                 "role": "user",
@@ -305,10 +378,8 @@ def _question_tail_ids(tokenizer: Any, question_text: str) -> list[int]:
             },
             {"role": "assistant", "content": ANSWER_PREFIX},
         ],
-        tokenize=False,
         add_generation_prompt=False,
         continue_final_message=True,
-        reasoning_effort="none",
     )
     return list(
         tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
@@ -349,13 +420,15 @@ def _chat_tail_ids(tokenizer: Any, messages: list[dict[str, Any]]) -> list[int]:
         return list(
             tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
         )
-    rendered = tokenizer.apply_chat_template(
+    needs_gen = rendered_messages[-1].get("role") != "assistant"
+    template_str = getattr(tokenizer, "chat_template", "") or ""
+    is_inkling_tmpl = "<|message_model|>" in template_str
+    rendered = _apply_chat_template(
+        tokenizer,
         rendered_messages,
-        tokenize=False,
-        add_generation_prompt=False,
-        reasoning_effort="none",
+        add_generation_prompt=needs_gen and not is_inkling_tmpl,
     )
-    if rendered_messages[-1].get("role") != "assistant":
+    if needs_gen and is_inkling_tmpl:
         rendered += "<|message_model|><|content_text|>"
     return list(
         tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
@@ -371,7 +444,7 @@ def _stop_token_ids(tokenizer: Any) -> set[int]:
         stops.update(int(x) for x in eos)
     convert = getattr(tokenizer, "convert_tokens_to_ids", None)
     if callable(convert):
-        for tok in ("<|end_message|>", "<|content_model_end_sampling|>"):
+        for tok in ("<|end_message|>", "<|content_model_end_sampling|>", "<|eot|>"):
             tid = convert(tok)
             if isinstance(tid, int) and tid >= 0:
                 stops.add(tid)
@@ -421,13 +494,26 @@ def _repeat_or_keep(arr: mx.array | None, batch_size: int) -> mx.array | None:
 
 
 def clone_inkling_cache(cache: list, batch_size: int = 1) -> list:
-    """Return a mutable shallow copy of an Inkling 2 cache, optionally batched."""
+    """Return a mutable shallow copy of a segment-model cache, optionally batched."""
     cloned = []
     for entry in cache:
-        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+        if _is_rotating_cache(entry):
+            c = type(entry)(max_size=entry.max_size, keep=getattr(entry, "keep", 0))
+            c.keys = _repeat_or_keep(entry.keys, batch_size)
+            c.values = _repeat_or_keep(entry.values, batch_size)
+            c.offset = entry.offset
+            c._idx = entry._idx
+            cloned.append(c)
+        elif hasattr(entry, "keys") and hasattr(entry, "offset"):
             c = type(entry)()
-            c.keys = _repeat_or_keep(entry.keys[..., : entry.offset, :], batch_size)
-            c.values = _repeat_or_keep(entry.values[..., : entry.offset, :], batch_size)
+            c.keys = _repeat_or_keep(
+                None if entry.keys is None else entry.keys[..., : entry.offset, :],
+                batch_size,
+            )
+            c.values = _repeat_or_keep(
+                None if entry.values is None else entry.values[..., : entry.offset, :],
+                batch_size,
+            )
             c.offset = entry.offset
             cloned.append(c)
         else:
@@ -506,7 +592,10 @@ def _pack_tail_batches(
 def _cache_nbytes(cache: list) -> int:
     total = 0
     for entry in cache:
-        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+        if _is_rotating_cache(entry):
+            if entry.keys is not None:
+                total += entry.keys.nbytes + entry.values.nbytes
+        elif hasattr(entry, "keys") and hasattr(entry, "offset"):
             if entry.keys is not None:
                 total += entry.keys[..., : entry.offset, :].nbytes
                 total += entry.values[..., : entry.offset, :].nbytes
@@ -519,7 +608,14 @@ def make_pack_cache(sink_cache: list, batch_size: int) -> list:
     """Mutable global KVCache + ephemeral sliding/conv views for segment packing without tail snapshots."""
     out = []
     for entry in sink_cache:
-        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+        if _is_rotating_cache(entry):
+            c = type(entry)(max_size=entry.max_size, keep=getattr(entry, "keep", 0))
+            c.keys = _repeat_or_keep(entry.keys, batch_size)
+            c.values = _repeat_or_keep(entry.values, batch_size)
+            c.offset = entry.offset
+            c._idx = entry._idx
+            out.append(c)
+        elif hasattr(entry, "keys") and hasattr(entry, "offset"):
             c = type(entry)()
             c.keys = _repeat_or_keep(entry.keys[..., : entry.offset, :], batch_size)
             c.values = _repeat_or_keep(entry.values[..., : entry.offset, :], batch_size)
@@ -534,6 +630,12 @@ def make_pack_cache(sink_cache: list, batch_size: int) -> list:
     return out
 
 
+def _call_hidden(inner: Any, chunk: mx.array, cache: list) -> mx.array:
+    if _is_muse_glimmer_model(inner):
+        return inner.model(chunk, cache=cache)
+    return inner.model(chunk, cache, None, capture={})
+
+
 def _prefill_hidden_only(inner: Any, tokens: mx.array, cache: list, eval_kv: list[int] | None = None) -> None:
     use_body = callable(getattr(inner, "model", None)) and not getattr(
         inner.model, "_reference_visits", None
@@ -544,7 +646,7 @@ def _prefill_hidden_only(inner: Any, tokens: mx.array, cache: list, eval_kv: lis
         end = min(total, pos + _PREFILL_STEP)
         chunk = tokens[:, pos:end]
         if use_body:
-            inner.model(chunk, cache, None, capture={})
+            _call_hidden(inner, chunk, cache)
         else:
             inner(chunk, cache=cache)
         if eval_kv is not None:
@@ -560,7 +662,7 @@ def _prefill_tokens(inner: Any, token_ids: list[int], cache: list) -> mx.array:
     logits = None
     while pos < len(token_ids):
         end = min(len(token_ids), pos + _PREFILL_STEP)
-        logits = inner(arr[:, pos:end], cache=cache)
+        logits = _extract_logits(inner(arr[:, pos:end], cache=cache))
         mx.eval(logits[:, -1:], [c.state for c in cache])
         pos = end
     return logits[:, -1, :]
@@ -569,9 +671,14 @@ def _prefill_tokens(inner: Any, token_ids: list[int], cache: list) -> mx.array:
 def _prefill_embeds(inner: Any, embeds: mx.array, cache: list) -> None:
     total = int(embeds.shape[1])
     pos = 0
+    is_glimmer = _is_muse_glimmer_model(inner)
     while pos < total:
         end = min(total, pos + _PREFILL_STEP)
-        inner(None, cache=cache, input_embeddings=embeds[:, pos:end, :])
+        chunk = embeds[:, pos:end, :]
+        if is_glimmer:
+            inner(None, cache=cache, inputs_embeds=chunk)
+        else:
+            inner(None, cache=cache, input_embeddings=chunk)
         mx.eval([c.state for c in cache])
         pos = end
 
@@ -648,7 +755,14 @@ def _gather_inkling_cache(cache: list, row_indices: list[int]) -> list:
     idx_arr = mx.array(row_indices, dtype=mx.int32)
     gathered = []
     for entry in cache:
-        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+        if _is_rotating_cache(entry):
+            c = type(entry)(max_size=entry.max_size, keep=getattr(entry, "keep", 0))
+            c.keys = None if entry.keys is None else entry.keys[idx_arr]
+            c.values = None if entry.values is None else entry.values[idx_arr]
+            c.offset = entry.offset
+            c._idx = entry._idx
+            gathered.append(c)
+        elif hasattr(entry, "keys") and hasattr(entry, "offset"):
             c = type(entry)()
             c.keys = (
                 None
@@ -862,7 +976,7 @@ def _prefill_batched_option_logits(
         and not getattr(inner.model, "_reference_visits", None)
     )
     if use_hidden and total <= _PREFILL_STEP and _is_shared_prefix_cache(cache):
-        out = inner.model(tokens, cache, None, capture={})
+        out = _call_hidden(inner, tokens, cache)
         last_idx = mx.array([length - 1 for length in lengths], dtype=mx.int32)
         stacked = out[mx.arange(batch_size, dtype=mx.int32), last_idx]
     else:
@@ -872,9 +986,9 @@ def _prefill_batched_option_logits(
             end = min(total, start + _PREFILL_STEP)
             chunk = tokens[:, start:end]
             out = (
-                inner.model(chunk, cache, None, capture={})
+                _call_hidden(inner, chunk, cache)
                 if use_hidden
-                else inner(chunk, cache=cache)
+                else _extract_logits(inner(chunk, cache=cache))
             )
             to_eval: list[Any] = [[c.state for c in cache]]
             for row, length in enumerate(lengths):
@@ -898,7 +1012,14 @@ def _prefill_batched_option_logits(
     bias = getattr(inner.lm_head, "bias", None)
     if bias is not None:
         logits = logits + bias[option_ids].astype(mx.float32)
-    softcap = float(getattr(inner, "_softcap", 0.0) or 0.0)
+    output_multiplier = float(getattr(inner, "output_multiplier", 1.0) or 1.0)
+    if output_multiplier != 1.0:
+        logits = logits * output_multiplier
+    softcap = float(
+        getattr(inner, "_softcap", 0.0)
+        or getattr(inner, "final_logit_softcapping", 0.0)
+        or 0.0
+    )
     if softcap > 0.0:
         logits = softcap * mx.tanh(logits / softcap)
     mx.eval(logits)
@@ -931,7 +1052,11 @@ def score_shared_prefix_tails(
     lm_rows = (
         _lm_head_rows(inner.lm_head, opt).astype(mx.float32) if use_hidden else None
     )
-    can_share = use_hidden and _cache_batch_size(base_cache) == 1
+    can_share = (
+        use_hidden
+        and not _is_muse_glimmer_model(inner)
+        and _cache_batch_size(base_cache) == 1
+    )
     order = sorted(range(len(tails)), key=lambda i: len(tails[i]))
     batches = (
         _pack_tail_batches(tails, order, max_batch, token_budget)
@@ -956,13 +1081,23 @@ def score_shared_prefix_tails(
 
 
 def _snapshot_tail(cache: list, global_indices: set[int]) -> tuple[dict, int]:
-    tail: dict[int, tuple[str, int, tuple]] = {}
+    tail: dict[int, tuple[str, Any, tuple]] = {}
     nbytes = 0
     to_eval: list[mx.array] = []
     for idx, entry in enumerate(cache):
         if idx in global_indices:
             continue
-        if isinstance(entry, inkling_cache.ArraysCache):
+        if _is_rotating_cache(entry):
+            snap = (
+                None if entry.keys is None else mx.contiguous(entry.keys),
+                None if entry.values is None else mx.contiguous(entry.values),
+            )
+            tail[idx] = (
+                "rotating",
+                (entry.max_size, getattr(entry, "keep", 0), entry.offset, entry._idx),
+                snap,
+            )
+        elif isinstance(entry, inkling_cache.ArraysCache):
             snap = entry.snapshot_state()
             tail[idx] = ("sliding", entry.window, snap)
         else:
@@ -1683,7 +1818,13 @@ class InklingSegmentStore:
                     if idx in global_set:
                         continue
                     kind, meta, snap = last_seg.tail[idx]
-                    if kind == "sliding":
+                    if kind == "rotating":
+                        max_size, keep, offset, r_idx = meta
+                        c = type(entry)(max_size=max_size, keep=keep)
+                        c.keys, c.values = snap
+                        c.offset, c._idx = offset, r_idx
+                        cache[idx] = c
+                    elif kind == "sliding":
                         c = inkling_cache.ArraysCache(len(snap), window=meta)
                         c.cache = list(snap)
                         cache[idx] = c
@@ -1692,7 +1833,7 @@ class InklingSegmentStore:
             elif reused_seg_tokens > 0:
                 _reset_conv_states(cache, global_set)
             mx.eval(to_eval)
-            inner.restore_cache(cache)
+            _restore_cache(inner, cache)
             reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
             reused_tokens = sink_len + reused_seg_tokens
             total_tokens = reused_tokens + len(reprefill_ids)
@@ -1720,19 +1861,25 @@ class InklingSegmentStore:
                     if idx in global_set:
                         continue
                     kind, meta, snap = last_seg.tail[idx]
-                    if kind == "sliding":
+                    if kind == "rotating":
+                        max_size, keep, offset, r_idx = meta
+                        c = type(entry)(max_size=max_size, keep=keep)
+                        c.keys, c.values = snap
+                        c.offset, c._idx = offset, r_idx
+                        cache[idx] = c
+                    elif kind == "sliding":
                         c = inkling_cache.ArraysCache(len(snap), window=meta)
                         c.cache = list(snap)
                         cache[idx] = c
                     else:
                         entry.cache = list(snap)
-                inner.restore_cache(cache)
+                _restore_cache(inner, cache)
             elif mounted == sink_len:
                 sink_cloned = clone_inkling_cache(sink_cache)
                 for idx in range(len(cache)):
                     if idx not in global_set:
                         cache[idx] = sink_cloned[idx]
-                inner.restore_cache(cache)
+                _restore_cache(inner, cache)
             total_tokens = sink_len + last_seg.tokens
             return cache, reprefill_ids, total_tokens, mounted
 
@@ -2094,6 +2241,7 @@ class InklingSegmentStore:
 
         can_share = (
             use_hidden
+            and not _is_muse_glimmer_model(inner)
             and (slot_cache_rows is None or len(set(slot_cache_rows)) == 1)
             and _cache_batch_size(base_cache) == 1
         )
@@ -2203,7 +2351,9 @@ class InklingSegmentStore:
                 ):
                     finish_reason = "stop"
                     break
-                logits = inner(mx.array([[token_id]], dtype=mx.int32), cache=cache)[:, -1, :]
+                logits = _extract_logits(
+                    inner(mx.array([[token_id]], dtype=mx.int32), cache=cache)
+                )[:, -1, :]
                 mx.eval(logits, [c.state for c in cache])
 
         text = tokenizer.decode(generated, skip_special_tokens=True) if generated else ""
