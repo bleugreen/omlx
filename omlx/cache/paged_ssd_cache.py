@@ -1277,6 +1277,9 @@ class PagedSSDCacheIndex:
         """
         self._index: dict[bytes, PagedSSDBlockMetadata] = {}
         self._lru: OrderedDict[bytes, float] = OrderedDict()
+        # Live child counts per parent_hash so SSD eviction can trim chains
+        # tail-first instead of breaking block 0 and stranding suffixes.
+        self._children: Counter[bytes] = Counter()
         self._total_size: int = 0
         self._max_size: int = max_size_bytes
         self._directory = directory
@@ -1299,10 +1302,16 @@ class PagedSSDCacheIndex:
                 old_meta = self._index[metadata.block_hash]
                 self._total_size -= old_meta.file_size
                 del self._lru[metadata.block_hash]
+                if old_meta.parent_hash is not None:
+                    self._children[old_meta.parent_hash] -= 1
+                    if self._children[old_meta.parent_hash] <= 0:
+                        del self._children[old_meta.parent_hash]
 
             self._index[metadata.block_hash] = metadata
             self._lru[metadata.block_hash] = metadata.last_access
             self._total_size += metadata.file_size
+            if metadata.parent_hash is not None:
+                self._children[metadata.parent_hash] += 1
             if self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
                 self._directory.add(replace(metadata))
@@ -1351,6 +1360,10 @@ class PagedSSDCacheIndex:
             metadata = self._index.pop(block_hash)
             del self._lru[block_hash]
             self._total_size -= metadata.file_size
+            if metadata.parent_hash is not None:
+                self._children[metadata.parent_hash] -= 1
+                if self._children[metadata.parent_hash] <= 0:
+                    del self._children[metadata.parent_hash]
             if self._directory is not None:
                 self._directory.remove(block_hash)
             for view in self._views:
@@ -1372,22 +1385,40 @@ class PagedSSDCacheIndex:
                 if self._directory is not None:
                     self._directory.touch(block_hash)
 
-    def get_lru_entries(self, count: int) -> list[PagedSSDBlockMetadata]:
-        """
-        Get least recently used entries.
-
-        Args:
-            count: Maximum number of entries to return.
-
-        Returns:
-            List of LRU metadata entries.
-        """
+    def get_lru_entries(
+        self,
+        count: int,
+        *,
+        exclude_hashes: set[bytes] | frozenset[bytes] | None = None,
+        leaf_first: bool = False,
+    ) -> list[PagedSSDBlockMetadata]:
+        """Get least recently used entries, optionally skipping protected hashes or preferring chain leaves."""
         with self._lock:
-            result = []
-            for block_hash in list(self._lru.keys())[:count]:
-                if block_hash in self._index:
-                    result.append(self._index[block_hash])
-            return result
+            if not exclude_hashes and not leaf_first:
+                result = []
+                for block_hash in list(self._lru.keys())[:count]:
+                    if block_hash in self._index:
+                        result.append(self._index[block_hash])
+                return result
+
+            leaves: list[PagedSSDBlockMetadata] = []
+            fallback: list[PagedSSDBlockMetadata] = []
+            for block_hash in self._lru:
+                if exclude_hashes and block_hash in exclude_hashes:
+                    continue
+                meta = self._index.get(block_hash)
+                if meta is None:
+                    continue
+                if leaf_first and block_hash in self._children:
+                    if len(fallback) < count:
+                        fallback.append(meta)
+                    continue
+                leaves.append(meta)
+                if len(leaves) >= count:
+                    return leaves
+            if len(leaves) < count and fallback:
+                leaves.extend(fallback[: count - len(leaves)])
+            return leaves
 
     def evict_until_size(
         self,
@@ -1584,13 +1615,22 @@ class GDNCheckpointIndex:
             self._lru.move_to_end(key)
             self._lru[key] = metadata.last_access
 
-    def get_lru_entries(self, count: int) -> list[GDNCheckpointMetadata]:
+    def get_lru_entries(
+        self,
+        count: int,
+        *,
+        exclude_hashes: set[bytes] | frozenset[bytes] | None = None,
+    ) -> list[GDNCheckpointMetadata]:
         with self._lock:
             result = []
-            for key in list(self._lru)[:count]:
+            for key in self._lru:
+                if exclude_hashes and key[1] in exclude_hashes:
+                    continue
                 metadata = self._index.get(key)
                 if metadata is not None:
                     result.append(metadata)
+                    if len(result) >= count:
+                        break
             return result
 
     def sort_lru_by_last_access(self) -> None:
@@ -1828,6 +1868,33 @@ class _SSDDirectory:
     def __init__(self, max_size_bytes: int):
         self.blocks = PagedSSDCacheIndex(max_size_bytes)
         self.gdn_sidecars = GDNCheckpointIndex(max_size_bytes)
+        self.protected_hashes: Counter[bytes] = Counter()
+        self.protected_lock = threading.Lock()
+
+
+class _ProtectedPrefixPin:
+    """Handle for pinning block hashes of an in-flight prefix store against SSD eviction."""
+
+    def __init__(self, directory: _SSDDirectory | None):
+        self._directory = directory
+        self._pinned: set[bytes] = set()
+
+    def add(self, block_hash: bytes | None) -> None:
+        if block_hash is None or self._directory is None or block_hash in self._pinned:
+            return
+        with self._directory.protected_lock:
+            self._directory.protected_hashes[block_hash] += 1
+        self._pinned.add(block_hash)
+
+    def release(self) -> None:
+        if not self._pinned or self._directory is None:
+            return
+        with self._directory.protected_lock:
+            for block_hash in self._pinned:
+                self._directory.protected_hashes[block_hash] -= 1
+                if self._directory.protected_hashes[block_hash] <= 0:
+                    del self._directory.protected_hashes[block_hash]
+        self._pinned.clear()
 
 
 _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
@@ -2250,7 +2317,11 @@ class PagedSSDCacheManager(CacheManager):
 
         # 2. Index second — makes the block discoverable in has_block/contains.
         if not self._index.contains(block_hash):
-            self._enforce_size_limit_for_new_block(blk_meta.file_size)
+            if not self._enforce_size_limit_for_new_block(blk_meta.file_size):
+                with self._pending_write_hashes_lock:
+                    self._pending_write_buffers.pop(block_hash, None)
+                    self._pending_write_hashes.discard(block_hash)
+                return False
             self._index.add(blk_meta)
 
         # 3. Queue third — enqueue for background writer.
@@ -2771,7 +2842,17 @@ class PagedSSDCacheManager(CacheManager):
                     # replaced. Account for the full incoming file while the old
                     # entry is protected; on promotion failure the old metadata
                     # is restored below and its file remains intact.
-                    self._enforce_size_limit_for_new_block(staged_stat.st_size)
+                    if not self._enforce_size_limit_for_new_block(staged_stat.st_size):
+                        if old is not None and self._is_safe_gdn_sidecar_file(
+                            old.file_path
+                        ):
+                            self._gdn_sidecar_index.add(old)
+                        logger.info(
+                            "SSD cache budget full with protected prefix; "
+                            "skipping GDN sidecar for %s",
+                            source_block_hash.hex()[:16],
+                        )
+                        return None
                     os.replace(staged_path, final_path)
                     _fsync_parent_dir(final_path)
                     committed_at = time.time()
@@ -4029,7 +4110,15 @@ class PagedSSDCacheManager(CacheManager):
             # Evict LRU blocks to make room for the new block. Done here
             # (post-tensor-build) so the actual block size is known and the
             # cache doesn't oscillate around the configured limit.
-            self._enforce_size_limit_for_new_block(estimated_size)
+            if not self._enforce_size_limit_for_new_block(estimated_size):
+                logger.info(
+                    "SSD cache budget full with protected prefix (%s / %s); "
+                    "skipping block %s",
+                    format_bytes(self._tracked_ssd_size()),
+                    format_bytes(self._get_effective_max_size()),
+                    block_hash.hex()[:16],
+                )
+                return False
 
             # SSD path: add to index for SSD file tracking
             self._index.add(block_metadata)
@@ -5200,27 +5289,53 @@ class PagedSSDCacheManager(CacheManager):
             disk_limit = int(disk_available * self._DISK_SAFE_RATIO)
             return min(self._max_size, disk_limit)
 
+    @contextlib.contextmanager
+    def protected_prefix(self):
+        """Pin block hashes of an active prefix store so tail saves never self-evict block 0."""
+        pin = _ProtectedPrefixPin(self._ssd_directory)
+        try:
+            yield pin
+        finally:
+            pin.release()
+
+    def _active_protected_hashes(
+        self, extra: set[bytes] | frozenset[bytes] | None = None
+    ) -> set[bytes]:
+        directory = self._ssd_directory
+        if directory is None:
+            return set(extra) if extra else set()
+        with directory.protected_lock:
+            active = set(directory.protected_hashes)
+        if extra:
+            active.update(extra)
+        return active
+
     def _evict_tracked_until_size(
         self,
         target_size: int,
         max_count: int | None = None,
+        protected_hashes: set[bytes] | frozenset[bytes] | None = None,
     ) -> list[tuple[Any, Any]]:
-        """Remove globally oldest tracked main or sidecar files.
+        """Remove globally oldest evictable main or sidecar files.
 
         Main blocks of every model and GDN sidecars share a single
-        deterministic LRU walk.  Equal timestamps are resolved in the fixed
-        order block, sidecar, then by the index's stable key ordering.  This
-        keeps the configured SSD limit safe while avoiding a second, competing
-        budget for GDN history.
+        deterministic LRU walk. Block eviction prefers chain leaves so an
+        eviction trims tails instead of breaking block 0, and hashes pinned by
+        an active ``protected_prefix`` store are never evicted.
         """
         evicted: list[tuple[Any, Any]] = []
+        exclude = self._active_protected_hashes(protected_hashes)
 
         while self._tracked_ssd_size() > target_size:
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            blocks = self._directory_index.get_lru_entries(1)
-            sidecars = self._gdn_sidecar_index.get_lru_entries(1)
+            blocks = self._directory_index.get_lru_entries(
+                1, exclude_hashes=exclude, leaf_first=True
+            )
+            sidecars = self._gdn_sidecar_index.get_lru_entries(
+                1, exclude_hashes=exclude
+            )
             if not blocks and not sidecars:
                 break
 
@@ -5245,13 +5360,12 @@ class PagedSSDCacheManager(CacheManager):
         *,
         max_unlinks: int | None = None,
         unbounded: bool = False,
-    ) -> None:
+        protected_hashes: set[bytes] | frozenset[bytes] | None = None,
+    ) -> bool:
         """Enforce size limit before adding a new block.
 
-        ``estimated_new_size`` should be the actual byte size of the block
-        about to be inserted. The 1 MiB default is for callers that don't
-        yet know the size at the time eviction is needed; passing the
-        actual size avoids cache oscillation around the configured limit.
+        Returns False only when protected hashes of an active prefix store
+        consume the entire SSD budget and no non-protected victims remain.
         """
         effective_max = self._get_effective_max_size()
 
@@ -5275,33 +5389,29 @@ class PagedSSDCacheManager(CacheManager):
         if max_count is None and not unbounded:
             max_count = _MAX_INLINE_UNLINKS_PER_SAVE
 
+        exclude = self._active_protected_hashes(protected_hashes)
         if self._tracked_ssd_size() > target_size:
             evicted = self._evict_tracked_until_size(
                 target_size,
                 max_count=max_count,
+                protected_hashes=exclude,
             )
-            # Inline unlinks on the calling thread. Eviction typically returns
-            # a single entry per save because the tracked LRU walk stops as
-            # soon as the shared SSD budget is back under target. Inline
-            # removes bounded-queue contention entirely. Hot cache is NOT
-            # touched here — ``delete_block()`` is the only path that clears
-            # both tiers.
-            #
-            # Bounded inline burst. The ENOSPC-recovery path invalidates the
-            # 30 s disk-usage cache, which can shrink the next
-            # ``_get_effective_max_size`` call sharply. Cap the burst at
-            # ``_MAX_INLINE_UNLINKS_PER_SAVE`` and leave remaining LRU
-            # entries in their indexes so subsequent saves drain the rest.
-            # Bounds per-call latency at the cost of taking multiple saves
-            # to fully reconverge.
             for source_index, metadata in evicted:
                 self._unlink_evicted(metadata, source_index)
-            if max_count is not None and len(evicted) >= max_count:
+            hit_cap = max_count is not None and len(evicted) >= max_count
+            if hit_cap:
                 logger.debug(
                     f"Inline eviction capped at {max_count} entries; "
                     f"{self._tracked_ssd_size() - target_size} bytes remain "
                     f"above target for subsequent saves to drain"
                 )
+            elif exclude and self._tracked_ssd_size() + estimated_new_size > effective_max:
+                # Invariant: never self-evict an active store's earlier prefix
+                # blocks or overflow max_size once the prefix fills the budget.
+                return False
+        elif exclude and self._tracked_ssd_size() + estimated_new_size > effective_max:
+            return False
+        return True
 
     def enforce_size_limit(self) -> int:
         """

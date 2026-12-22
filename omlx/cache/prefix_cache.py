@@ -242,6 +242,24 @@ class BlockCacheEntry:
     last_access: float
 
 
+# Default sidecar checkpoint stride (in blocks) for heavy sliding-window
+# ArraysCache layouts (e.g., Inkling-2's 7-slot sliding KV + conv caches).
+_SLIDING_ARRAYS_MIN_ARITY = 6
+_SLIDING_ARRAYS_CHECKPOINT_STRIDE = 16
+
+
+def _should_commit_split_gdn_checkpoint(
+    block_index: int, is_last_block: bool, stride: int
+) -> bool:
+    if is_last_block:
+        return True
+    if stride <= 0:
+        return block_index == 0
+    if stride == 1:
+        return True
+    return block_index == 0 or (block_index + 1) % stride == 0
+
+
 class BlockAwarePrefixCache(CacheManager):
     """
     Prefix cache that uses PagedCacheManager for block-based storage.
@@ -281,6 +299,7 @@ class BlockAwarePrefixCache(CacheManager):
         paged_cache_manager: PagedCacheManager,
         paged_ssd_cache_manager: PagedSSDCacheManager | None = None,
         gdn_ssd_split_enabled: bool = False,
+        gdn_checkpoint_stride: int | None = None,
     ):
         """
         Initialize block-aware prefix cache.
@@ -296,7 +315,9 @@ class BlockAwarePrefixCache(CacheManager):
         self.paged_ssd_cache = paged_ssd_cache_manager
         self.block_size = paged_cache_manager.block_size
         self._gdn_ssd_split_enabled = bool(gdn_ssd_split_enabled)
+        self._gdn_checkpoint_stride = gdn_checkpoint_stride
         self._gdn_split_fallback_reported = False
+        self._stride_checkpoint_hashes: set[bytes] = set()
         self._gdn_checkpoint_loader: (
             Callable[[Any], list[dict[str, Any]] | None] | None
         ) = None
@@ -479,6 +500,69 @@ class BlockAwarePrefixCache(CacheManager):
                 cache_data = ("__nstate__", type_name, list(state))
             payloads[layer_idx] = (cache_data, layer_state.get("meta_state", ()))
         return payloads
+
+    def _split_gdn_checkpoint_stride(
+        self,
+        layer_cache_types: list[str] | tuple[str, ...] | None = None,
+        cache_data: list[Any] | None = None,
+    ) -> int:
+        if self._gdn_checkpoint_stride is not None:
+            return int(self._gdn_checkpoint_stride)
+        max_arity = max(self._arrays_state_arities.values(), default=0)
+        if max_arity < _SLIDING_ARRAYS_MIN_ARITY and cache_data and layer_cache_types:
+            for layer_idx, type_name in enumerate(layer_cache_types):
+                if (
+                    CacheTypeRegistry.is_arrays_family(type_name)
+                    and layer_idx < len(cache_data)
+                    and isinstance(cache_data[layer_idx], dict)
+                ):
+                    state = cache_data[layer_idx].get("state", ())
+                    if isinstance(state, (list, tuple)):
+                        max_arity = max(max_arity, len(state))
+        # Invariant: sliding-window ArraysCache models (e.g. Inkling-2, 7 slots)
+        # carry ~164 MiB per sidecar, so checkpoint sparsely instead of every block.
+        return (
+            _SLIDING_ARRAYS_CHECKPOINT_STRIDE
+            if max_arity >= _SLIDING_ARRAYS_MIN_ARITY
+            else 1
+        )
+
+    def should_capture_split_gdn_boundary(
+        self, token_count: int, *, is_terminal: bool = False
+    ) -> bool:
+        """Return whether a prefill boundary at ``token_count`` needs a staged sidecar."""
+        if is_terminal or not self._gdn_ssd_split_enabled or self.block_size <= 0:
+            return True
+        stride = self._split_gdn_checkpoint_stride()
+        if stride == 1:
+            return True
+        if token_count <= 0 or token_count % self.block_size != 0:
+            return True
+        block_index = (token_count // self.block_size) - 1
+        return _should_commit_split_gdn_checkpoint(block_index, False, stride)
+
+    def _forget_split_gdn_checkpoint(
+        self,
+        block_hash: bytes,
+        layer_cache_types: list[str] | tuple[str, ...] | None,
+    ) -> None:
+        manager = self.paged_ssd_cache
+        signature_builder = getattr(manager, "gdn_cache_signature_for", None)
+        if not callable(signature_builder):
+            signature_builder = getattr(manager, "cache_signature_for", None)
+        forgetter = getattr(manager, "forget_gdn_checkpoint", None)
+        if not callable(signature_builder) or not callable(forgetter):
+            return
+        try:
+            cache_signature = signature_builder(
+                model_name=self.paged_cache.model_name,
+                num_layers=len(layer_cache_types or []),
+                block_size=self.block_size,
+                layer_cache_types=layer_cache_types or [],
+            )
+            forgetter(block_hash, cache_signature)
+        except Exception:
+            logger.exception("Failed to forget superseded GDN sidecar")
 
     def _has_split_gdn_checkpoint(
         self,
@@ -1023,6 +1107,59 @@ class BlockAwarePrefixCache(CacheManager):
         Returns:
             BlockTable for the stored cache, or None on failure
         """
+        protect_fn = (
+            getattr(self.paged_ssd_cache, "protected_prefix", None)
+            if self.paged_ssd_cache is not None
+            else None
+        )
+        if callable(protect_fn):
+            with protect_fn() as prefix_pin:
+                return self._store_cache_impl(
+                    request_id,
+                    tokens,
+                    cache_data,
+                    model_cache_config=model_cache_config,
+                    boundary_snapshots=boundary_snapshots,
+                    extra_keys=extra_keys,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
+                    hot_cache_write_back=hot_cache_write_back,
+                    _store_exact_terminal=_store_exact_terminal,
+                    _store_tail_terminal=_store_tail_terminal,
+                    _store_shared_tail=_store_shared_tail,
+                    _prefix_pin=prefix_pin,
+                )
+        return self._store_cache_impl(
+            request_id,
+            tokens,
+            cache_data,
+            model_cache_config=model_cache_config,
+            boundary_snapshots=boundary_snapshots,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+            hot_cache_write_back=hot_cache_write_back,
+            _store_exact_terminal=_store_exact_terminal,
+            _store_tail_terminal=_store_tail_terminal,
+            _store_shared_tail=_store_shared_tail,
+        )
+
+    def _store_cache_impl(
+        self,
+        request_id: str,
+        tokens: list[int],
+        cache_data: list[Any],
+        model_cache_config: ModelCacheConfig | None = None,
+        boundary_snapshots: dict[int, list[Any]] | None = None,
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+        hot_cache_write_back: bool = True,
+        _store_exact_terminal: bool = False,
+        _store_tail_terminal: bool = False,
+        _store_shared_tail: bool = False,
+        _prefix_pin: Any = None,
+    ) -> BlockTable | None:
         if not tokens:
             return None
 
@@ -1065,6 +1202,11 @@ class BlockAwarePrefixCache(CacheManager):
             ]
 
         split_gdn_layout = self._gdn_split_layout_supported(layer_cache_types)
+        checkpoint_stride = (
+            self._split_gdn_checkpoint_stride(layer_cache_types, cache_data)
+            if split_gdn_layout
+            else 1
+        )
 
         # Get or create block table
         block_table = self.paged_cache.get_block_table(request_id)
@@ -1221,6 +1363,12 @@ class BlockAwarePrefixCache(CacheManager):
         tip_block_saved = False
         tail_in_table = False
 
+        if _prefix_pin is not None:
+            for existing_bid in block_table.block_ids:
+                existing_blk = self.paged_cache.allocated_blocks.get(existing_bid)
+                if existing_blk is not None:
+                    _prefix_pin.add(existing_blk.block_hash)
+
         for i in range(num_new_blocks):
             start_idx = i * self.block_size
             end_idx = min(start_idx + self.block_size, len(new_tokens))
@@ -1230,6 +1378,15 @@ class BlockAwarePrefixCache(CacheManager):
             global_start = existing_tokens + start_idx
             global_end = existing_tokens + end_idx
             is_last_block = i == num_new_blocks - 1
+            global_block_idx = (global_end - 1) // self.block_size if global_end > 0 else 0
+            is_stride_checkpoint = (
+                checkpoint_stride == 1
+                or global_block_idx == 0
+                or (checkpoint_stride > 1 and (global_block_idx + 1) % checkpoint_stride == 0)
+            )
+            need_split_gdn_checkpoint = _should_commit_split_gdn_checkpoint(
+                global_block_idx, is_last_block, checkpoint_stride
+            )
             has_boundary_snapshot = (
                 boundary_snapshots is not None and global_end in boundary_snapshots
             )
@@ -1348,8 +1505,12 @@ class BlockAwarePrefixCache(CacheManager):
                         ),
                     )
                 if existing_block:
-                    if split_gdn_layout and not self._has_split_gdn_checkpoint(
-                        existing_block.block_hash, layer_cache_types
+                    if (
+                        split_gdn_layout
+                        and need_split_gdn_checkpoint
+                        and not self._has_split_gdn_checkpoint(
+                            existing_block.block_hash, layer_cache_types
+                        )
                     ):
                         checkpoint_committed = self._commit_split_gdn_checkpoint(
                             boundary_snapshots,
@@ -1370,6 +1531,10 @@ class BlockAwarePrefixCache(CacheManager):
                                 [existing_block.block_id]
                             )
                             break
+                        if is_stride_checkpoint and existing_block.block_hash is not None:
+                            self._stride_checkpoint_hashes.add(existing_block.block_hash)
+                    if _prefix_pin is not None:
+                        _prefix_pin.add(existing_block.block_hash)
                     # Dedup'd blocks are never rewritten, so a block first
                     # stored without snapshot coverage keeps placeholder
                     # non-sliceable payloads forever. When this store carries
@@ -1618,6 +1783,8 @@ class BlockAwarePrefixCache(CacheManager):
                         tail_terminal=is_tail_terminal,
                     )
                     if saved:
+                        if _prefix_pin is not None:
+                            _prefix_pin.add(block.block_hash)
                         if split_gdn_layout:
                             if is_exact_split_block:
                                 checkpoint_committed = (
@@ -1631,7 +1798,7 @@ class BlockAwarePrefixCache(CacheManager):
                                         layer_meta_states,
                                     )
                                 )
-                            else:
+                            elif need_split_gdn_checkpoint:
                                 checkpoint_committed = (
                                     self._commit_split_gdn_checkpoint(
                                         boundary_snapshots,
@@ -1641,6 +1808,15 @@ class BlockAwarePrefixCache(CacheManager):
                                         layer_meta_states,
                                     )
                                 )
+                                if checkpoint_committed and is_stride_checkpoint:
+                                    self._stride_checkpoint_hashes.add(block.block_hash)
+                                    if (
+                                        len(self._stride_checkpoint_hashes)
+                                        > _TIP_LINEAGE_MAX_ENTRIES
+                                    ):
+                                        self._stride_checkpoint_hashes.clear()
+                            else:
+                                checkpoint_committed = True
                             if not checkpoint_committed:
                                 logger.warning(
                                     "Rejecting split-GDN placeholder block %s "
@@ -1734,12 +1910,13 @@ class BlockAwarePrefixCache(CacheManager):
         rotating_layout = bool(layer_cache_types) and any(
             CacheTypeRegistry.is_rotating_family(t) for t in layer_cache_types
         )
+        sparse_split_sidecars = split_gdn_layout and checkpoint_stride != 1
         if (
             not _store_shared_tail
             and tip_block_saved
             and first_new_block_idx is not None
             and first_new_block_idx < len(block_table.block_ids)
-            and (rotating_layout or tail_in_table)
+            and (rotating_layout or tail_in_table or sparse_split_sidecars)
         ):
             new_tip_id = block_table.block_ids[-1]
             new_tip = self.paged_cache.allocated_blocks.get(new_tip_id)
@@ -1768,6 +1945,13 @@ class BlockAwarePrefixCache(CacheManager):
                         elif rotating_layout:
                             self._strip_rotating_payload(
                                 superseded, hot_cache_write_back
+                            )
+                        elif (
+                            sparse_split_sidecars
+                            and superseded not in self._stride_checkpoint_hashes
+                        ):
+                            self._forget_split_gdn_checkpoint(
+                                superseded, layer_cache_types
                             )
                     self._tip_lineage[new_tip.block_hash] = prev_tip_hash
                     if len(self._tip_lineage) > _TIP_LINEAGE_MAX_ENTRIES:

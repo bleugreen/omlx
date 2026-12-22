@@ -8838,6 +8838,17 @@ class Scheduler:
         next identical-prompt request rejected the cache and re-
         prefilled from scratch.
         """
+        block_size = self.config.paged_cache_block_size
+        if self.block_aware_cache is not None and block_size > 0:
+            prompt_len = len(request.prompt_token_ids)
+            last_full_boundary = (prompt_len // block_size) * block_size
+            is_terminal = total_tokens == last_full_boundary or total_tokens == getattr(
+                request, "junction_end", None
+            )
+            if not self.block_aware_cache.should_capture_split_gdn_boundary(
+                total_tokens, is_terminal=is_terminal
+            ):
+                return
         snapshot_cache = [
             c if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES else None
             for c in prompt_cache

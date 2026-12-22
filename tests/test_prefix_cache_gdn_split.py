@@ -1264,3 +1264,274 @@ def test_split_tail_two_turns_back_drops_its_sidecar(tmp_path):
     finally:
         boundary.shutdown()
         ssd.close()
+
+
+class _SlidingArraysModel:
+    def __init__(self):
+        self.layers = [MagicMock(), MagicMock()]
+
+    def make_cache(self):
+        from mlx_lm.models.cache import ArraysCache, KVCache
+
+        return [KVCache(), ArraysCache(size=7)]
+
+
+def _sliding_arrays_extracted(seq_len: int, marker: float) -> list[dict]:
+    keys = mx.full((1, 2, seq_len, 4), marker, dtype=mx.float16)
+    values = mx.full((1, 2, seq_len, 4), marker + 0.5, dtype=mx.float16)
+    slots = [
+        mx.full((1, 2, 4, 4), marker, dtype=mx.float16),
+        mx.full((1, 2, 4, 4), marker + 0.25, dtype=mx.float16),
+        mx.full((1, 3, 4), marker + 1.0, dtype=mx.float32),
+        mx.full((1, 3, 4), marker + 2.0, dtype=mx.float32),
+        mx.full((1, 3, 4), marker + 3.0, dtype=mx.float32),
+        mx.full((1, 3, 4), marker + 4.0, dtype=mx.float32),
+        mx.zeros((1,), dtype=mx.int32),
+    ]
+    return [
+        {
+            "state": (keys, values),
+            "class_name": "KVCache",
+            "cache_type": "KVCache",
+            "meta_state": (seq_len,),
+        },
+        {
+            "state": slots,
+            "class_name": "ArraysCache",
+            "cache_type": "ArraysCache",
+            "meta_state": (),
+        },
+    ]
+
+
+def test_store_cache_never_self_evicts_block_zero_when_prompt_exceeds_ssd_cap(tmp_path):
+    cache_dir = tmp_path / "cache"
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=64,
+        model_name="hybrid-model",
+        initial_blocks=64,
+    )
+    probe_ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "probe",
+        max_size_bytes=10 * 1024**2,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    probe_boundary = BoundarySnapshotSSDStore(tmp_path / "probe", pending_max_bytes=1024**2)
+    try:
+        probe_prefix = BlockAwarePrefixCache(
+            model=_HybridModel(),
+            paged_cache_manager=PagedCacheManager(
+                block_size=BLOCK_SIZE, max_blocks=16, model_name="hybrid-model", initial_blocks=16
+            ),
+            paged_ssd_cache_manager=probe_ssd,
+            gdn_ssd_split_enabled=True,
+        )
+        assert probe_boundary.save(
+            "p", BLOCK_SIZE, [MagicMock()], lambda _s: (_hybrid_extracted(BLOCK_SIZE, 1.0), None)
+        )
+        p_prov = _BoundarySnapshotProvider(probe_boundary, "p", [BLOCK_SIZE], {}, paged_ssd_manager=probe_ssd)
+        probe_prefix.store_cache("p", list(range(BLOCK_SIZE)), _hybrid_extracted(BLOCK_SIZE, 1.0), boundary_snapshots=p_prov)
+        one_block_total = probe_ssd._tracked_ssd_size()
+    finally:
+        probe_boundary.shutdown()
+        probe_ssd.close()
+
+    # Budget fits ~3 blocks (main + sidecar), while the prompt has 10 blocks.
+    max_bytes = int(one_block_total * 3.4)
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=max_bytes,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=1024**2)
+    prefix = BlockAwarePrefixCache(
+        model=_HybridModel(),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    try:
+        n_blocks = 10
+        tokens = list(range(n_blocks * BLOCK_SIZE))
+        boundaries = [b * BLOCK_SIZE for b in range(1, n_blocks + 1)]
+        for tc in boundaries:
+            ex = _hybrid_extracted(tc, float(tc))
+            assert boundary.save("big", tc, [MagicMock()], lambda _s, ex=ex: (ex, None))
+        provider = _BoundarySnapshotProvider(boundary, "big", boundaries, {}, paged_ssd_manager=ssd)
+        stored = prefix.store_cache(
+            "big",
+            tokens,
+            _hybrid_extracted(len(tokens), float(len(tokens))),
+            boundary_snapshots=provider,
+            hot_cache_write_back=False,
+        )
+        assert stored is not None
+        stored_hashes = _block_hashes(prefix, stored)
+        assert 1 <= len(stored_hashes) < n_blocks
+        # Block 0 must remain intact and reachable instead of self-evicted.
+        assert ssd.has_block(stored_hashes[0])
+        assert ssd._tracked_ssd_size() <= max_bytes
+        paged.release_for_eviction(stored.block_ids)
+
+        hit_table, remaining = prefix.fetch_cache("next-turn", tokens)
+        assert hit_table is not None
+        assert hit_table.num_tokens == len(stored_hashes) * BLOCK_SIZE
+        assert len(remaining) == len(tokens) - hit_table.num_tokens
+        restored = prefix.reconstruct_cache(hit_table)
+        assert restored is not None
+        assert hit_table.num_tokens >= BLOCK_SIZE
+        prefix.release_cache("next-turn")
+    finally:
+        boundary.shutdown()
+        ssd.close()
+
+
+def test_ssd_eviction_trims_other_chains_leaf_first(tmp_path):
+    cache_dir = tmp_path / "cache"
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=10 * 1024**2,
+        expected_model_name="kv-model",
+        expected_num_layers=1,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=["KVCache"],
+    )
+    try:
+        kv = [(mx.ones((1, 2, BLOCK_SIZE, 4), dtype=mx.float16), mx.ones((1, 2, BLOCK_SIZE, 4), dtype=mx.float16))]
+        hashes = [f"a{i}".encode().ljust(32, b"\0") for i in range(4)]
+        for idx, h in enumerate(hashes):
+            parent = None if idx == 0 else hashes[idx - 1]
+            assert ssd.save_block(
+                h, kv, BLOCK_SIZE, "kv-model", ["KVCache"], hot_cache_write_back=False, parent_hash=parent
+            )
+        total_before = ssd._directory_index.total_size
+        # Evict 1 block: must choose leaf hashes[3], not prefix root hashes[0].
+        evicted = ssd._evict_tracked_until_size(total_before - 1)
+        evicted_hashes = [m.block_hash for _, m in evicted]
+        assert evicted_hashes == [hashes[3]]
+        assert ssd._directory_index.contains(hashes[0])
+        assert ssd._directory_index.contains(hashes[1])
+        assert ssd._directory_index.contains(hashes[2])
+    finally:
+        ssd.close()
+
+
+def test_sliding_arrays_sparse_sidecars_and_supersede_on_extend(tmp_path):
+    cache_dir = tmp_path / "cache"
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=128,
+        model_name="inkling-like",
+        initial_blocks=128,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=200 * 1024**2,
+        expected_model_name="inkling-like",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=4 * 1024**2)
+    prefix = BlockAwarePrefixCache(
+        model=_SlidingArraysModel(),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    signature = ssd.gdn_cache_signature_for(
+        model_name="inkling-like",
+        num_layers=2,
+        block_size=BLOCK_SIZE,
+        layer_cache_types=LAYER_TYPES,
+    )
+
+    try:
+        # 20 blocks: auto stride=16 captures only blocks 0, 15, and tip 19.
+        n_blocks = 20
+        tokens = list(range(n_blocks * BLOCK_SIZE))
+        expected_snaps = [1 * BLOCK_SIZE, 16 * BLOCK_SIZE, 20 * BLOCK_SIZE]
+        for b_idx in range(n_blocks):
+            tc = (b_idx + 1) * BLOCK_SIZE
+            is_term = b_idx == n_blocks - 1
+            assert prefix.should_capture_split_gdn_boundary(tc, is_terminal=is_term) == (
+                tc in expected_snaps
+            )
+        for tc in expected_snaps:
+            ex = _sliding_arrays_extracted(tc, float(tc))
+            assert boundary.save("t1", tc, [MagicMock()], lambda _s, ex=ex: (ex, None))
+        provider = _BoundarySnapshotProvider(
+            boundary, "t1", expected_snaps, {}, paged_ssd_manager=ssd
+        )
+        stored = prefix.store_cache(
+            "t1",
+            tokens,
+            _sliding_arrays_extracted(len(tokens), float(len(tokens))),
+            boundary_snapshots=provider,
+            hot_cache_write_back=False,
+        )
+        assert stored is not None and stored.num_tokens == len(tokens)
+        hashes = _block_hashes(prefix, stored)
+        sidecar_indices = [
+            i for i, h in enumerate(hashes) if ssd.has_gdn_checkpoint(h, signature)
+        ]
+        assert sidecar_indices == [0, 15, 19]
+        paged.release_for_eviction(stored.block_ids)
+
+        # Full restore hits tip block 19 with zero walkback.
+        hit, rem = prefix.fetch_cache("r-full", tokens)
+        assert hit is not None and rem == []
+        restored = prefix.reconstruct_cache(hit)
+        assert restored is not None and hit.num_tokens == 20 * BLOCK_SIZE
+        paged.release_for_eviction(hit.block_ids)
+
+        # Multi-turn growth supersedes 2-turns-back non-stride tip sidecar (19)
+        # once turns end at blocks 20 and 21, keeping stride anchors (0, 15) and
+        # the immediate previous tip (20) + newest tip (21).
+        for turn_idx, total_blocks in enumerate((21, 22), start=2):
+            rid = f"t{turn_idx}"
+            t_toks = list(range(total_blocks * BLOCK_SIZE))
+            prefix.fetch_cache(rid, t_toks)
+            tc = total_blocks * BLOCK_SIZE
+            ex = _sliding_arrays_extracted(tc, float(tc))
+            assert boundary.save(rid, tc, [MagicMock()], lambda _s, ex=ex: (ex, None))
+            prov = _BoundarySnapshotProvider(boundary, rid, [tc], {}, paged_ssd_manager=ssd)
+            st = prefix.store_cache(
+                rid,
+                t_toks,
+                _sliding_arrays_extracted(tc, float(tc)),
+                boundary_snapshots=prov,
+                hot_cache_write_back=False,
+            )
+            assert st is not None and st.num_tokens == tc
+            hashes = _block_hashes(prefix, st)
+            paged.release_for_eviction(st.block_ids)
+
+        assert ssd.has_gdn_checkpoint(hashes[0], signature)
+        assert ssd.has_gdn_checkpoint(hashes[15], signature)
+        assert not ssd.has_gdn_checkpoint(hashes[19], signature)
+        assert ssd.has_gdn_checkpoint(hashes[20], signature)
+        assert ssd.has_gdn_checkpoint(hashes[21], signature)
+
+        # Branching at block 17 walks back cleanly to stride checkpoint block 15.
+        branch_tokens = tokens[: 18 * BLOCK_SIZE] + [99999]
+        hit, rem = prefix.fetch_cache("r-branch", branch_tokens)
+        assert hit is not None
+        restored = prefix.reconstruct_cache(hit)
+        assert restored is not None and hit.num_tokens == 16 * BLOCK_SIZE
+        paged.release_for_eviction(hit.block_ids)
+    finally:
+        boundary.shutdown()
+        ssd.close()
