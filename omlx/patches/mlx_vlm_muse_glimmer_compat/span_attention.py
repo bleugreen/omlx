@@ -133,7 +133,7 @@ _PARTIAL = """
     }
 """
 
-_JOIN = """
+_JOIN_BODY = """
     const uint d = thread_position_in_threadgroup.x;
     const int line = int(threadgroup_position_in_grid.y);
     const int site = int(threadgroup_position_in_grid.z);
@@ -152,8 +152,29 @@ _JOIN = """
         mass += w * stats[at * 2 + 1];
         value += w * o_part[at * D + d];
     }
-    out[((long(site) * 16 + lane) * rows + row) * D + d] = T(value / mass);
+    const T attn_v = T(value / mass);
 """
+
+_JOIN = (
+    _JOIN_BODY
+    + """
+    out[((long(site) * 16 + lane) * rows + row) * D + d] = attn_v;
+"""
+)
+
+_JOIN_GATED = (
+    _JOIN_BODY
+    + """
+    const int batch = site / KVH;
+    const int head = (site % KVH) * 16 + lane;
+    const long out_row = long(batch) * rows + row;
+    const uint col = uint(head) * D + d;
+    const T g = qkvg[out_row * QKVG_COLS + GATE_OFF + col];
+    const T y = T(1) / (T(1) + T(metal::precise::exp(metal::abs(float(g)))));
+    const T sig = (g < T(0)) ? y : T(1) - y;
+    out[out_row * (KVH * 16 * D) + col] = attn_v * sig;
+"""
+)
 
 
 @functools.cache
@@ -172,6 +193,12 @@ def _kernels():
             input_names=["o_part", "stats", "params"],
             output_names=["out"],
             source=_JOIN,
+        ),
+        mx.fast.metal_kernel(
+            name="omlx_span_attention_join_gated",
+            input_names=["o_part", "stats", "params", "qkvg"],
+            output_names=["out"],
+            source=_JOIN_GATED,
         ),
     )
 
@@ -207,7 +234,9 @@ def query_spans(rows: tuple, length: int, window: int | None) -> mx.array:
     return mx.array(spans, dtype=mx.int32)
 
 
-def span_attention(queries, keys, values, scale: float, spans) -> mx.array:
+def span_attention(
+    queries, keys, values, scale: float, spans, *, gate=None, gate_offset: int = 0
+) -> mx.array:
     batch, heads, rows, width = queries.shape
     kv_heads, total = keys.shape[1], keys.shape[2]
     sites = batch * kv_heads
@@ -215,7 +244,7 @@ def span_attention(queries, keys, values, scale: float, spans) -> mx.array:
     parts = -(-total // chunk)
     bits = struct.unpack("<i", struct.pack("<f", scale))[0]
     params = mx.array([chunk, parts, bits, rows], dtype=mx.int32)
-    partial, join = _kernels()
+    partial, join, join_gated = _kernels()
     template = [("T", queries.dtype), ("D", width), ("KVH", kv_heads)]
     lines = sites * rows * parts * GROUP
     o_part, stats = partial(
@@ -226,6 +255,19 @@ def span_attention(queries, keys, values, scale: float, spans) -> mx.array:
         output_shapes=[(lines, width), (lines, 2)],
         output_dtypes=[mx.float32, mx.float32],
     )
+    if gate is not None:
+        return join_gated(
+            inputs=[o_part, stats, params, gate],
+            template=[
+                *template,
+                ("QKVG_COLS", gate.shape[-1]),
+                ("GATE_OFF", gate_offset),
+            ],
+            grid=(width, GROUP * rows, sites),
+            threadgroup=(width, 1, 1),
+            output_shapes=[(batch, rows, heads * width)],
+            output_dtypes=[queries.dtype],
+        )[0]
     return join(
         inputs=[o_part, stats, params],
         template=template[:2],

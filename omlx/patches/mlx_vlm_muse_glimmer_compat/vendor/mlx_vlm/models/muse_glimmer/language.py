@@ -22,7 +22,12 @@ from ..cache import (
 from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.rope_utils import initialize_rope
 
-from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+from omlx.patches.mlx_lm_mtp import drafter_target
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    decode_kernels,
+    norm_kernels,
+    span_attention,
+)
 from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
@@ -84,6 +89,8 @@ def _attention_sdpa(
     scale: float,
     mask: Optional[mx.array],
     sliding_window: Optional[int],
+    gate: Optional[mx.array] = None,
+    gate_offset: int = 0,
 ) -> mx.array:
     plain = isinstance(keys, mx.array) and (
         isinstance(mask, str) or (sliding_window and mask is None)
@@ -94,7 +101,16 @@ def _attention_sdpa(
         whole = ((0, keys.shape[2]),) * queries.shape[0]
         rows = whole if plain else tuple(mask)
         spans = span_attention.query_spans(rows, queries.shape[2], sliding_window)
-        return span_attention.span_attention(queries, keys, values, scale, spans)
+        gated = gate is not None and gate.dtype == queries.dtype
+        return span_attention.span_attention(
+            queries,
+            keys,
+            values,
+            scale,
+            spans,
+            gate=gate if gated else None,
+            gate_offset=gate_offset,
+        )
     if isinstance(mask, list):
         rows = [
             _causal_sdpa(
@@ -203,6 +219,13 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        stacked = decode_kernels.stacked_linear(
+            (self.gate_proj, self.up_proj), "_omlx_stacked_gate_up"
+        )
+        if stacked is not None:
+            gu = stacked(x)
+            inter = gu.shape[-1] // 2
+            return self.down_proj(swiglu(gu[..., :inter], gu[..., inter:]))
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
@@ -254,19 +277,67 @@ class Attention(nn.Module):
         cache: Optional[Any] = None,
     ) -> mx.array:
         batch, length, _ = x.shape
-        queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
-        keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
-        values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+        stacked = decode_kernels.stacked_linear(
+            (self.q_proj, self.k_proj, self.v_proj, self.gate_proj),
+            "_omlx_stacked_qkvg",
+        )
+        gate_buf = None
+        gate_off = (self.n_heads + 2 * self.n_kv_heads) * self.head_dim
+        if stacked is not None:
+            qkvg = stacked(x)
+            gate_buf = qkvg
+            if decode_kernels.fits_prep_qkv(
+                qkvg, self.head_dim, self.rope, self.use_rope
+            ):
+                offset = cache.offset if cache is not None else 0
+                queries, keys, values = decode_kernels.prep_qkv(
+                    qkvg,
+                    self.n_heads,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    self.qk_norm.eps,
+                    self.qk_scale_factor,
+                    self.use_rope,
+                    self.rope,
+                    offset,
+                )
+            else:
+                q_end = self.n_heads * self.head_dim
+                k_end = q_end + self.n_kv_heads * self.head_dim
+                queries = qkvg[..., :q_end].reshape(
+                    batch, length, self.n_heads, self.head_dim
+                )
+                keys = qkvg[..., q_end:k_end].reshape(
+                    batch, length, self.n_kv_heads, self.head_dim
+                )
+                values = qkvg[..., k_end:gate_off].reshape(
+                    batch, length, self.n_kv_heads, self.head_dim
+                )
+                queries = _rescale(
+                    self.qk_norm(queries), self.qk_scale_factor
+                ).transpose(0, 2, 1, 3)
+                keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+                values = values.transpose(0, 2, 1, 3)
+                if self.use_rope:
+                    offset = cache.offset if cache is not None else 0
+                    queries = self.rope(queries, offset=offset)
+                    keys = self.rope(keys, offset=offset)
+        else:
+            queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
+            keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+            values = self.v_proj(x).reshape(
+                batch, length, self.n_kv_heads, self.head_dim
+            )
 
-        queries = _rescale(self.qk_norm(queries), self.qk_scale_factor)
-        queries = queries.transpose(0, 2, 1, 3)
-        keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
-        values = values.transpose(0, 2, 1, 3)
+            queries = _rescale(self.qk_norm(queries), self.qk_scale_factor)
+            queries = queries.transpose(0, 2, 1, 3)
+            keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+            values = values.transpose(0, 2, 1, 3)
 
-        if self.use_rope:
-            offset = cache.offset if cache is not None else 0
-            queries = self.rope(queries, offset=offset)
-            keys = self.rope(keys, offset=offset)
+            if self.use_rope:
+                offset = cache.offset if cache is not None else 0
+                queries = self.rope(queries, offset=offset)
+                keys = self.rope(keys, offset=offset)
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -279,9 +350,17 @@ class Attention(nn.Module):
             scale=self.scale,
             mask=mask,
             sliding_window=self.sliding_window,
+            gate=gate_buf,
+            gate_offset=gate_off,
         )
-        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        output = output * mx.sigmoid(self.gate_proj(x))
+        if output.ndim == 4:
+            output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            gate = (
+                gate_buf[..., gate_off:]
+                if gate_buf is not None
+                else self.gate_proj(x)
+            )
+            output = output * mx.sigmoid(gate)
         return self.o_proj(output)
 
 
@@ -301,6 +380,33 @@ class DecoderLayer(nn.Module):
             args.hidden_size, args.post_norm_eps
         )
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
+
+    def _forward_fused(
+        self,
+        residual: mx.array,
+        normed_input: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+        next_norm: Optional[CenteredRMSNorm],
+    ) -> tuple[mx.array, Optional[mx.array]]:
+        attn_out = self.self_attn(normed_input, mask=mask, cache=cache)
+        residual, mlp_input = norm_kernels.norm_add_norm(
+            residual,
+            attn_out,
+            self.post_attention_layernorm,
+            self.pre_feedforward_layernorm,
+        )
+        mlp_out = self.mlp(mlp_input)
+        if next_norm is not None:
+            return norm_kernels.norm_add_norm(
+                residual, mlp_out, self.post_feedforward_layernorm, next_norm
+            )
+        return (
+            norm_kernels.norm_add_norm(
+                residual, mlp_out, self.post_feedforward_layernorm
+            ),
+            None,
+        )
 
     def __call__(
         self,
@@ -383,6 +489,37 @@ class TextModel(nn.Module):
             full_mask = _row_spans(full, length) or full_mask
             if sliding:
                 sliding_mask = _row_spans(sliding, length) or sliding_mask
+
+        if (
+            norm_kernels.fits(hidden_states)
+            and self.layers
+            and all(type(layer) is DecoderLayer for layer in self.layers)
+        ):
+            attn_in = norm_kernels.norm_add_norm(
+                None, hidden_states, self.layers[0].input_layernorm
+            )
+            last = len(self.layers) - 1
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                mask = sliding_mask if layer.is_sliding else full_mask
+                next_norm = (
+                    self.layers[index + 1].input_layernorm if index < last else None
+                )
+                hidden_states, attn_in = layer._forward_fused(
+                    hidden_states,
+                    attn_in,
+                    mask=mask,
+                    cache=layer_cache,
+                    next_norm=next_norm,
+                )
+                # Invariant: cross-layer norm fusion skips DecoderLayer.__call__,
+                # so report the layer output to DFlash capture hooks directly.
+                drafter_target.record(hidden_states)
+                if flush and index in _FLUSH_AFTER:
+                    if attn_in is not None:
+                        mx.async_eval(hidden_states, attn_in)
+                    else:
+                        mx.async_eval(hidden_states)
+            return self.norm(hidden_states)
 
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             mask = sliding_mask if layer.is_sliding else full_mask

@@ -17,10 +17,16 @@ import pytest
 
 try:
     import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_map
     from mlx_vlm.models import cache as vlm_cache
 
-    from omlx.patches.mlx_lm_mtp import cache_rollback
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+    from omlx.patches.mlx_lm_mtp import cache_rollback, drafter_target
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        decode_kernels,
+        norm_kernels,
+        span_attention,
+    )
     from omlx.patches.qwen35_deferred_realign import (
         apply_qwen35_deferred_realign_patch,
     )
@@ -1224,3 +1230,142 @@ def test_left_padded_batch_decode_matches_solo(applied):
 
     for i, expected in enumerate(solo):
         assert mx.allclose(batched[i], expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize("use_rope", [True, False])
+def test_prep_qkv_matches_reference_bit_exact(applied, use_rope):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(11)
+    b, l, nq, nkv, d = 2, 5, 16, 2, 128
+    qkvg = (mx.random.normal((b, l, (2 * nq + 2 * nkv) * d)) * 1.5).astype(mx.bfloat16)
+    rope = nn.RoPE(d, traditional=False, base=500000.0)
+    offsets = mx.array([2048, -2], dtype=mx.int32)
+    qk_norm = muse_lang.RMSNormNoScale(1e-5)
+    q_scale = 0.5
+
+    q_end = nq * d
+    k_end = q_end + nkv * d
+    v_end = k_end + nkv * d
+    q_ref = muse_lang._rescale(
+        qk_norm(qkvg[..., :q_end].reshape(b, l, nq, d)), q_scale
+    ).transpose(0, 2, 1, 3)
+    k_ref = qk_norm(qkvg[..., q_end:k_end].reshape(b, l, nkv, d)).transpose(0, 2, 1, 3)
+    v_ref = qkvg[..., k_end:v_end].reshape(b, l, nkv, d).transpose(0, 2, 1, 3)
+    if use_rope:
+        q_ref = rope(q_ref, offset=offsets)
+        k_ref = rope(k_ref, offset=offsets)
+
+    q_got, k_got, v_got = decode_kernels.prep_qkv(
+        qkvg, nq, nkv, d, 1e-5, q_scale, use_rope, rope, offsets
+    )
+    assert mx.array_equal(q_got, q_ref).item()
+    assert mx.array_equal(k_got, k_ref).item()
+    assert mx.array_equal(v_got, v_ref).item()
+
+
+def test_span_attention_gated_matches_separate_transpose_and_sigmoid(applied):
+    if not span_attention.available():
+        pytest.skip("needs a tensor-unit GPU")
+    mx.random.seed(13)
+    b, nq, nkv, rows, d = 2, 32, 2, 6, 128
+    q = mx.random.normal((b, nq, rows, d)).astype(mx.bfloat16)
+    k, v = (mx.random.normal((b, nkv, 256, d)).astype(mx.bfloat16) for _ in range(2))
+    qkvg = (mx.random.normal((b, rows, (2 * nq + 2 * nkv) * d)) * 2.0).astype(
+        mx.bfloat16
+    )
+    gate_off = (nq + 2 * nkv) * d
+    spans = span_attention.query_spans(((0, 256), (31, 250)), rows, None)
+
+    plain = span_attention.span_attention(q, k, v, d**-0.5, spans)
+    expected = plain.transpose(0, 2, 1, 3).reshape(b, rows, -1) * mx.sigmoid(
+        qkvg[..., gate_off:]
+    )
+    got = span_attention.span_attention(
+        q, k, v, d**-0.5, spans, gate=qkvg, gate_offset=gate_off
+    )
+    assert mx.array_equal(got, expected).item()
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_fused_glimmer_matches_reference_and_drafter_captures(
+    applied, monkeypatch, quantized
+):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        head_dim=32,
+        max_position_embeddings=128,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[10000.0, 0],
+    )
+    mx.random.seed(17)
+    lm = muse_lang.LanguageModel(cfg)
+    lm.update(tree_map(lambda a: a.astype(mx.bfloat16), lm.parameters()))
+    if quantized:
+        nn.quantize(lm, group_size=64, bits=4)
+    mx.eval(lm.parameters())
+    drafter_target.apply(lm)
+
+    prompt = mx.array([[1, 5, 9, 13, 17, 21, 25, 29, 33, 37]], dtype=mx.int32)
+    step1 = mx.array([[41]], dtype=mx.int32)
+    step4 = mx.array([[41, 42, 43, 44]], dtype=mx.int32)
+
+    def run_once(tokens, cache, *, disable_fusion: bool):
+        with monkeypatch.context() as mp:
+            if disable_fusion:
+                mp.setattr(decode_kernels, "stacked_linear", lambda *a, **kw: None)
+                mp.setattr(norm_kernels, "fits", lambda *a, **kw: False)
+            return lm(tokens, cache=cache, capture_layer_ids=[0, 1])
+
+    c_ref, c_opt = lm.make_cache(), lm.make_cache()
+    run_once(prompt, c_ref, disable_fusion=True)
+    run_once(prompt, c_opt, disable_fusion=False)
+    ref1 = run_once(step1, c_ref, disable_fusion=True)
+    opt1 = run_once(step1, c_opt, disable_fusion=False)
+    mx.eval(ref1.logits, opt1.logits, ref1.hidden_states, opt1.hidden_states)
+    assert mx.allclose(opt1.logits, ref1.logits, atol=2e-2).item()
+    for rh, oh in zip(ref1.hidden_states, opt1.hidden_states, strict=True):
+        assert mx.allclose(oh, rh, atol=2e-2).item()
+
+    ref4 = run_once(step4, c_ref, disable_fusion=True)
+    opt4 = run_once(step4, c_opt, disable_fusion=False)
+    mx.eval(ref4.logits, opt4.logits)
+    assert mx.allclose(opt4.logits, ref4.logits, atol=2e-2).item()
+
+    # Invariant: replacing a child weight invalidates the stacked cache.
+    mlp = lm.layers[0].mlp
+    before_fused = decode_kernels.stacked_linear(
+        (mlp.gate_proj, mlp.up_proj), "_omlx_stacked_gate_up"
+    )
+    assert before_fused is not None
+    mlp.gate_proj.weight = mx.contiguous(mlp.gate_proj.weight)
+    after_fused = decode_kernels.stacked_linear(
+        (mlp.gate_proj, mlp.up_proj), "_omlx_stacked_gate_up"
+    )
+    assert after_fused is not None and after_fused is not before_fused
+
+    # Invariant: TextModel fused loop keeps Attention.__call__(x, mask=..., cache=...)
+    # compatible with qwen35_q4_mlp's 3-arg monkey-patch wrapper.
+    orig_attn_call = muse_lang.Attention.__call__
+    monkeypatch.setattr(
+        muse_lang.Attention,
+        "__call__",
+        lambda self, x, mask=None, cache=None: orig_attn_call(
+            self, x, mask=mask, cache=cache
+        ),
+    )
+    wrapped_out = lm(step1, cache=lm.make_cache()).logits
+    mx.eval(wrapped_out)
+    assert wrapped_out.shape == (1, 1, 64)
