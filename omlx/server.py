@@ -9216,8 +9216,6 @@ async def create_anthropic_message(
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
-        if prebuilt_segment_kwargs:
-            chat_kwargs.update(prebuilt_segment_kwargs)
 
         # Add stop sequences. Thinking comes back as its own block, so they
         # skip it (#3943).
@@ -10033,8 +10031,6 @@ async def create_response(
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
-        if prebuilt_segment_kwargs:
-            chat_kwargs.update(prebuilt_segment_kwargs)
 
         # Add compiled grammar for logit-level structured output.
         if compiled_grammar is not None:
