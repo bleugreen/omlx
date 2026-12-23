@@ -81,7 +81,10 @@ class ClefPlan:
     pixel_values: np.ndarray | None = None
     image_grid_thw: np.ndarray | None = None
     prefix_length: int = 0
+    """Leading tokens that do not depend on the questions: the system prompt,
+    the images and the state."""
     images: bytes | None = None
+    """Digest of the image pixels, set when the prefix cache is enabled."""
 
 
 def encode_record(
@@ -90,21 +93,13 @@ def encode_record(
     image_tokens: list[int] | None = None,
     max_length: int = MAX_LENGTH,
     truncate: bool = True,
-) -> tuple[list[int], list]:
-    """Build the prompt token ids and the question/option spans."""
-    ids, fields, _ = _encode_record(
-        tokenize, request, image_tokens, max_length, truncate
-    )
-    return ids, fields
-
-
-def _encode_record(
-    tokenize,
-    request: dict,
-    image_tokens: list[int] | None,
-    max_length: int,
-    truncate: bool,
 ) -> tuple[list[int], list, int]:
+    """Build the prompt token ids and the question/option spans.
+
+    Each text piece is tokenized on its own, as in training. The state is
+    cut to fit ``max_length`` unless ``truncate`` is False. Also returns the
+    length of the prompt before the schema.
+    """
     schema = tokenize("\n\nSCHEMA FIELDS:\n")
     fields = []
     for number, (question_id, question) in enumerate(request["questions"].items(), 1):
@@ -254,6 +249,7 @@ class JointSchemaHead(nn.Module):
         layers: int,
         heads: int,
         feedforward: int,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.hidden_norm = nn.LayerNorm(hidden_size)
@@ -369,8 +365,6 @@ def format_answer(question: dict, probabilities: dict[str, float]) -> dict:
 class ClefModel:
     """Clef or Clef-Flash: a Qwen3.5 backbone plus the joint schema head."""
 
-    prefix_reuse = True
-
     def __init__(self, model_path: str, trust_remote_code: bool = False):
         self.model_path = model_path
         self.backbone = DecisionBackbone(model_path, trust_remote_code)
@@ -415,14 +409,12 @@ class ClefModel:
             )
             image_tokens = backbone.tokenize(text + "\n")
 
-        ids, fields, prefix_length = _encode_record(
-            backbone.tokenize, request, image_tokens, MAX_LENGTH, truncate
+        ids, fields, prefix_length = encode_record(
+            backbone.tokenize, request, image_tokens, truncate=truncate
         )
-        images_digest = (
-            image_digest(pixel_values, image_grid_thw)
-            if backbone.prefix_cache is not None and pixel_values is not None
-            else None
-        )
+        images = None
+        if backbone.prefix_cache is not None and pixel_values is not None:
+            images = image_digest(pixel_values, image_grid_thw)
         return ClefPlan(
             input_ids=np.asarray(ids, dtype=np.int32),
             questions=request["questions"],
@@ -436,15 +428,20 @@ class ClefModel:
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
             prefix_length=prefix_length,
-            images=images_digest,
+            images=images,
         )
 
     def run(self, plan: ClefPlan, chunk_size: ChunkSize) -> Generator[int, None, dict]:
-        """Prefill the prompt, yielding per chunk, then score every option."""
+        """Prefill the prompt, yielding per chunk, then score every option.
+
+        With a prefix cache, the prompt before the schema (system prompt,
+        images and state) is prefilled on its own and reused by later requests
+        that repeat it with other questions; the schema continues from it.
+        """
         backbone = self.backbone
         split = plan.prefix_length
         cached_tokens = 0
-        if backbone.prefix_cache is not None and 0 < split < len(plan.input_ids):
+        if backbone.prefix_cache is not None:
             prefix = yield from backbone.prefill_prefix(
                 plan.input_ids[:split],
                 plan.pixel_values,
@@ -461,7 +458,8 @@ class ClefModel:
                 schema, embeds, positions, prefix.cache, chunk_size, keep_all=True
             )
             hidden = mx.concatenate([prefix.hidden, rest], axis=0)
-            cached_tokens = prefix.cached_tokens
+            if prefix.cached:
+                cached_tokens = split
         else:
             embeds, positions = backbone.embed(
                 plan.input_ids, plan.pixel_values, plan.image_grid_thw

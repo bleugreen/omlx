@@ -2,7 +2,7 @@
 """
 Decision engine for oMLX.
 
-Serves decision models (Clef, OpenJev, Decision 3.0, d1) through
+Serves decision models (Clef, OpenJev, Decision 3.0, d1, Hindsight) through
 ``/v1/systemone``. A request runs prompt forwards and no decoding. The engine
 steps the model's generator one chunk per executor call, so active chat
 decodes get the GPU between chunks.
@@ -11,7 +11,6 @@ decodes get the GPU between chunks.
 import asyncio
 import gc
 import logging
-import os
 import time
 from collections.abc import Generator
 from pathlib import Path
@@ -25,6 +24,7 @@ from ..models.clef import ClefModel
 from ..models.d1 import D1Model
 from ..models.d3 import D3Model
 from ..models.decision import PrefixCache
+from ..models.hindsight import HindsightModel
 from ..models.openjev import OpenJevModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
 from .base import BaseNonStreamingEngine
@@ -37,33 +37,11 @@ _MODEL_CLASSES = {
     "openjev": OpenJevModel,
     "d3": D3Model,
     "d1": D1Model,
+    "hindsight": HindsightModel,
 }
-DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model
+DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model | HindsightModel
 
-_MIN_PREFIX_CACHE_BYTES = 1024**3
-_MAX_AUTO_PREFIX_CACHE_BYTES = 16 * 1024**3
-
-
-def _default_prefix_cache_bytes() -> int:
-    try:
-        total_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (AttributeError, OSError, ValueError):
-        return _MIN_PREFIX_CACHE_BYTES
-    return max(
-        _MIN_PREFIX_CACHE_BYTES,
-        min(_MAX_AUTO_PREFIX_CACHE_BYTES, total_ram // 16),
-    )
-
-
-def _resolve_prefix_cache_bytes(scheduler_config: SchedulerConfig | None) -> int:
-    if scheduler_config is not None:
-        explicit = getattr(scheduler_config, "decision_prefix_cache_bytes", None)
-        if explicit is not None:
-            return max(0, int(explicit))
-        hot = int(getattr(scheduler_config, "hot_cache_max_size", 0) or 0)
-        if hot > 0:
-            return hot
-    return _default_prefix_cache_bytes()
+DECISION_PREFIX_CACHE_BYTES = 1024**3
 
 
 class DecisionEngine(BaseNonStreamingEngine):
@@ -81,7 +59,9 @@ class DecisionEngine(BaseNonStreamingEngine):
         self._prefill_step = max(
             1, int(getattr(scheduler_config, "prefill_step_size", 0) or 2048)
         )
-        self._prefix_cache_bytes = _resolve_prefix_cache_bytes(scheduler_config)
+        self._prefix_cache_enabled = bool(
+            getattr(scheduler_config, "paged_ssd_cache_dir", None)
+        )
         self._model: DecisionModel | None = None
         self._kind: str | None = None
         # One request at a time: requests share one GPU executor, so running
@@ -110,7 +90,7 @@ class DecisionEngine(BaseNonStreamingEngine):
         if kind is None:
             raise ValueError(
                 f"{self._model_name} is not a supported decision model "
-                "(Clef, OpenJev, Decision 3.0 or d1)"
+                "(Clef, OpenJev, Decision 3.0, d1 or Hindsight)"
             )
         logger.info(f"Starting decision engine ({kind}): {self._model_name}")
         model = _MODEL_CLASSES[kind](
@@ -118,13 +98,8 @@ class DecisionEngine(BaseNonStreamingEngine):
         )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(get_mlx_executor(), model.load)
-        backbone = getattr(model, "backbone", None)
-        if (
-            self._prefix_cache_bytes > 0
-            and backbone is not None
-            and getattr(model, "prefix_reuse", False)
-        ):
-            backbone.prefix_cache = PrefixCache(self._prefix_cache_bytes)
+        if self._prefix_cache_enabled and isinstance(model, ClefModel | OpenJevModel):
+            model.backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
         self._model = model
         self._kind = kind
         logger.info(f"Decision engine started: {self._model_name}")
@@ -206,16 +181,11 @@ class DecisionEngine(BaseNonStreamingEngine):
             self._fairness.settle(time.perf_counter() - start, tokens, contended)
 
     def get_stats(self) -> dict[str, Any]:
-        stats: dict[str, Any] = {
+        return {
             "model_name": self._model_name,
             "loaded": self._model is not None,
             "decision_kind": self._kind,
         }
-        backbone = None if self._model is None else getattr(self._model, "backbone", None)
-        prefix_cache = None if backbone is None else backbone.prefix_cache
-        if prefix_cache is not None:
-            stats["prefix_cache"] = prefix_cache.stats()
-        return stats
 
     def get_model_info(self) -> dict[str, Any]:
         info: dict[str, Any] = {
