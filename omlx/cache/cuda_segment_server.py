@@ -392,6 +392,20 @@ class CudaSegmentPacker:
                 h = self.stage.layers[j](h, cache, self.stage.frequencies)
             mx.eval(h, [a for c in job for a in c.arrays()])
 
+    def _prefill_glimmer_batched(self, job: list, token_rows: list[list[int]]) -> None:
+        batch = len(token_rows)
+        max_len = max(len(r) for r in token_rows)
+        padded = np.zeros((batch, max_len), dtype=np.int32)
+        for row_idx, row in enumerate(token_rows):
+            padded[row_idx, : len(row)] = row
+        eps = self.stage.layers[0].eps
+        for start in range(0, max_len, self.chunk_size):
+            chunk_ids = mx.array(padded[:, start : start + self.chunk_size], dtype=mx.int32)
+            h = mx.fast.rms_norm(self.stage.embedding(chunk_ids), None, eps)
+            for j, cache in enumerate(job):
+                h = self.stage.layers[j](h, cache, self.stage.frequencies)
+            mx.eval(h, [a for c in job for a in c.arrays()])
+
     def _prefill_inkling(
         self, job: list, token_ids: list[int], entered: dict[int, mx.array]
     ) -> dict[int, mx.array]:
@@ -428,14 +442,22 @@ class CudaSegmentPacker:
         self._sink_entered = entered
         return self._sink_len, job, entered
 
-    def _clone_job(self, job: list) -> list:
+    def _clone_job(self, job: list, batch_size: int = 1) -> list:
         out = []
         if self.family == "muse_glimmer":
             for c in job:
                 nc = type(c)(c.window)
                 if c.keys is not None:
-                    nc.keys = mx.contiguous(c.keys)
-                    nc.values = mx.contiguous(c.values)
+                    nc.keys = (
+                        mx.repeat(c.keys, batch_size, axis=0)
+                        if batch_size > 1
+                        else mx.contiguous(c.keys)
+                    )
+                    nc.values = (
+                        mx.repeat(c.values, batch_size, axis=0)
+                        if batch_size > 1
+                        else mx.contiguous(c.values)
+                    )
                     nc.offset = c.offset
                 out.append(nc)
         else:
@@ -670,6 +692,270 @@ class CudaSegmentPacker:
             "pushed": pushed,
         }
 
+    def _persist_packed_segment(
+        self,
+        seg_id: str,
+        mkey: str,
+        frame: str,
+        path: str,
+        fids: list[int],
+        active_codec: str,
+        arrays: dict[str, mx.array],
+        k_parts: dict[str, int],
+        v_parts: dict[str, int],
+        kv_bytes: int,
+        dt: float,
+    ) -> tuple[dict[str, Any], Path]:
+        weights_path, meta_path = self._disk_paths(seg_id)
+        meta = {
+            "segment_id": seg_id,
+            "model_key": mkey,
+            "frame": frame,
+            "path": path,
+            "tokens": len(fids),
+            "kv_bytes": kv_bytes,
+            "codec": active_codec,
+            "codec_version": _CODEC_VERSIONS[active_codec],
+            "kv_indices": list(self.global_indices),
+            "quant_parts": next(iter(k_parts.values())),
+            "k_parts": k_parts,
+            "v_parts": v_parts,
+        }
+        tmp_weights = weights_path.with_name(f".{seg_id}.tmp.safetensors")
+        tmp_meta = meta_path.with_suffix(".json.tmp")
+        mx.save_safetensors(str(tmp_weights), arrays)
+        tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+        entry_bytes = tmp_weights.stat().st_size + tmp_meta.stat().st_size
+
+        with self._disk_lock:
+            old = self._disk_entries.pop(seg_id, 0)
+            if old:
+                self.disk_bytes -= old
+            to_unlink = self._evict_disk_locked(entry_bytes, protected=seg_id)
+        for w_path, m_path in to_unlink:
+            w_path.unlink(missing_ok=True)
+            m_path.unlink(missing_ok=True)
+
+        os.replace(tmp_weights, weights_path)
+        os.replace(tmp_meta, meta_path)
+        with self._disk_lock:
+            prev = self._disk_entries.pop(seg_id, 0)
+            if prev:
+                self.disk_bytes -= prev
+            self._disk_entries[seg_id] = entry_bytes
+            self.disk_bytes += entry_bytes
+            self.packed_count += 1
+            self.total_packed_tokens += len(fids)
+            self.total_pack_seconds += dt
+        return meta, weights_path
+
+    def pack_batch(
+        self,
+        items: list[tuple[str, str]],
+        *,
+        model_key: str | None = None,
+        frame: str = DEFAULT_SEGMENT_FRAME,
+        codec: str | None = None,
+        push_url: str | None = None,
+        max_batch: int = 16,
+        token_budget: int = 6144,
+    ) -> list[dict[str, Any]]:
+        """Pack multiple files using length-bucketed batched prefill on CUDA."""
+        active_codec = self.default_codec if not codec else str(codec)
+        if active_codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported codec: {active_codec!r}")
+        mkey = self.canonical_model_key(model_key)
+
+        results: list[dict[str, Any] | None] = [None] * len(items)
+        # Deduplicate identical segments within the same batch and fast-path warm disk hits.
+        pending: list[tuple[str, str, list[int], list[int]]] = []
+        pending_by_id: dict[str, int] = {}
+        for idx, (path, content) in enumerate(items):
+            seg_id = segment_digest(mkey, frame, path, content, active_codec)
+            weights_path, meta_path = self._disk_paths(seg_id)
+            if weights_path.is_file() and meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    self._touch_disk(seg_id)
+                    with self._disk_lock:
+                        self.hits += 1
+                    results[idx] = {
+                        "segment": seg_id,
+                        "tokens": int(meta["tokens"]),
+                        "bytes": int(meta.get("kv_bytes") or weights_path.stat().st_size),
+                        "built": False,
+                        "codec": meta["codec"],
+                        "frame": meta["frame"],
+                    }
+                    continue
+                except (OSError, ValueError, KeyError):
+                    pass
+            if seg_id in pending_by_id:
+                pending[pending_by_id[seg_id]][3].append(idx)
+                continue
+            fids = list(
+                self.tokenizer.encode(
+                    frame_text(path, content), add_special_tokens=False
+                ).ids
+            )
+            if not fids:
+                raise ValueError("segment content produced zero tokens")
+            pending_by_id[seg_id] = len(pending)
+            pending.append((seg_id, path, fids, [idx]))
+
+        if not pending:
+            return [r for r in results if r is not None]
+
+        # Non-glimmer families fall back to serial packing.
+        if self.family != "muse_glimmer":
+            for seg_id, path, fids, orig_indices in pending:
+                first_i = orig_indices[0]
+                res = self.pack_segment(
+                    items[first_i][0],
+                    items[first_i][1],
+                    model_key=mkey,
+                    frame=frame,
+                    codec=active_codec,
+                    push_url=push_url,
+                )
+                for oi in orig_indices:
+                    results[oi] = dict(res) if oi == first_i else {**res, "built": False}
+            return [r for r in results if r is not None]
+
+        # Length-bucketed grouping: only batch items that fit inside the sliding
+        # window together with the sink (<= 1024 tokens) so fused SDPA runs bit-exact
+        # with low padding overhead. Longer files already saturate GB10 at B=1.
+        pending.sort(key=lambda entry: len(entry[2]))
+        max_batch_len = max(128, min(1024, self.window_size - 256))
+        buckets: list[list[tuple[str, str, list[int], list[int]]]] = []
+        cur: list[tuple[str, str, list[int], list[int]]] = []
+        for entry in pending:
+            elen = len(entry[2])
+            if elen > max_batch_len:
+                if cur:
+                    buckets.append(cur)
+                    cur = []
+                buckets.append([entry])
+                continue
+            if cur:
+                cand_n = len(cur) + 1
+                min_len = len(cur[0][2])
+                if (
+                    cand_n > max_batch
+                    or cand_n * elen > token_budget
+                    or (min_len > 0 and elen * 100 > min_len * 135)
+                ):
+                    buckets.append(cur)
+                    cur = [entry]
+                else:
+                    cur.append(entry)
+            else:
+                cur.append(entry)
+        if cur:
+            buckets.append(cur)
+
+        target = push_url or self.push_url
+        to_push: list[tuple[dict[str, Any], Path, list[int]]] = []
+
+        for bucket in buckets:
+            if len(bucket) == 1:
+                seg_id, path, fids, orig_indices = bucket[0]
+                first_i = orig_indices[0]
+                res = self.pack_segment(
+                    items[first_i][0],
+                    items[first_i][1],
+                    model_key=mkey,
+                    frame=frame,
+                    codec=active_codec,
+                    push_url=push_url,
+                )
+                for oi in orig_indices:
+                    results[oi] = dict(res) if oi == first_i else {**res, "built": False}
+                continue
+
+            with self._gpu_lock:
+                t0 = time.perf_counter()
+                sink_len, sink_job, _ = self._ensure_sink_locked()
+                bsz = len(bucket)
+                job = self._clone_job(sink_job, batch_size=bsz)
+                self._prefill_glimmer_batched(job, [entry[2] for entry in bucket])
+                mx.synchronize()
+                prefill_dt = time.perf_counter() - t0
+                tot_bucket_tokens = sum(len(entry[2]) for entry in bucket)
+
+                for row_idx, (seg_id, path, fids, orig_indices) in enumerate(bucket):
+                    t_pack0 = time.perf_counter()
+                    tail_window = min(len(fids), self.window_size)
+                    arrays: dict[str, mx.array] = {
+                        "tail_ids": mx.array(
+                            np.asarray(fids[-tail_window:], dtype=np.int32)
+                        )
+                    }
+                    k_parts: dict[str, int] = {}
+                    v_parts: dict[str, int] = {}
+                    kv_bytes = 0
+                    for gidx in self.global_indices:
+                        c = job[gidx]
+                        k = mx.contiguous(
+                            c.keys[row_idx : row_idx + 1, :, sink_len : sink_len + len(fids), :]
+                        )
+                        v = mx.contiguous(
+                            c.values[row_idx : row_idx + 1, :, sink_len : sink_len + len(fids), :]
+                        )
+                        qk, qv = _pack_kv(k, v, active_codec)
+                        for p, arr in enumerate(qk):
+                            arrays[f"k.{gidx}.{p}"] = arr
+                            kv_bytes += arr.nbytes
+                        for p, arr in enumerate(qv):
+                            arrays[f"v.{gidx}.{p}"] = arr
+                            kv_bytes += arr.nbytes
+                        k_parts[str(gidx)] = len(qk)
+                        v_parts[str(gidx)] = len(qv)
+                    mx.eval(list(arrays.values()))
+                    mx.synchronize()
+                    share_dt = prefill_dt * (len(fids) / max(tot_bucket_tokens, 1)) + (
+                        time.perf_counter() - t_pack0
+                    )
+                    meta, wpath = self._persist_packed_segment(
+                        seg_id,
+                        mkey,
+                        frame,
+                        path,
+                        fids,
+                        active_codec,
+                        arrays,
+                        k_parts,
+                        v_parts,
+                        kv_bytes,
+                        share_dt,
+                    )
+                    res_obj = {
+                        "segment": seg_id,
+                        "tokens": len(fids),
+                        "bytes": kv_bytes,
+                        "built": True,
+                        "codec": active_codec,
+                        "frame": frame,
+                        "pack_ms": round(share_dt * 1000.0, 2),
+                        "tok_per_s": round(len(fids) / max(share_dt, 1e-6), 1),
+                        "batch_size": bsz,
+                        "pushed": False,
+                    }
+                    for j, oi in enumerate(orig_indices):
+                        results[oi] = dict(res_obj) if j == 0 else {**res_obj, "built": False}
+                    if target:
+                        to_push.append((meta, wpath, orig_indices))
+                del job
+                mx.clear_cache()
+
+        for meta, wpath, orig_indices in to_push:
+            pushed = self._push_to_downstream(target, meta, wpath)
+            for oi in orig_indices:
+                if results[oi] is not None:
+                    results[oi]["pushed"] = pushed
+
+        return [r for r in results if r is not None]
+
     def stats(self) -> dict[str, Any]:
         with self._disk_lock:
             avg_tps = (
@@ -799,19 +1085,18 @@ def make_handler(packer: CudaSegmentPacker):
                 codec = body.get("codec")
                 model_key = body.get("model")
                 push_url = body.get("push_url")
-                results = []
                 try:
-                    for item in items:
-                        results.append(
-                            packer.pack_segment(
-                                str(item.get("path") or ""),
-                                str(item.get("content") or ""),
-                                model_key=model_key,
-                                frame=frame,
-                                codec=codec,
-                                push_url=push_url,
-                            )
-                        )
+                    pairs = [
+                        (str(item.get("path") or ""), str(item.get("content") or ""))
+                        for item in items
+                    ]
+                    results = packer.pack_batch(
+                        pairs,
+                        model_key=model_key,
+                        frame=frame,
+                        codec=codec,
+                        push_url=push_url,
+                    )
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
