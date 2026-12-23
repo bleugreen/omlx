@@ -82,6 +82,7 @@ _SHARED_TAIL_TOKEN_BUDGET = 4096
 _MAX_PACK_BATCH = 32
 _PACK_TOKEN_BUDGET = 3072
 _MAX_MOUNTED_PREFIXES = 2
+_MAX_CUSTOM_SINKS = 16
 _TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 _MIN_STORE_BYTES = 1024**3
 _MAX_AUTO_STORE_BYTES = 16 * 1024**3
@@ -327,12 +328,41 @@ def _has_chat_template(tokenizer: Any) -> bool:
     return True
 
 
+def inject_segment_sentinel(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a shallow copy of ``messages`` with ``Reference files:\\n{_SENTINEL}\\n\\n`` in the first user turn."""
+    rendered_messages: list[dict[str, Any]] = []
+    injected = False
+    prefix = f"Reference files:\n{_SENTINEL}\n\n"
+    for msg in messages:
+        role = msg.get("role", "user")
+        if not injected and role == "user":
+            content = msg.get("content", "")
+            new_msg = dict(msg)
+            if isinstance(content, str):
+                new_msg["content"] = f"{prefix}{content}"
+            elif isinstance(content, list):
+                new_msg["content"] = [{"type": "text", "text": prefix}, *content]
+            else:
+                new_msg["content"] = prefix
+            rendered_messages.append(new_msg)
+            injected = True
+        else:
+            rendered_messages.append(dict(msg))
+    if not injected:
+        rendered_messages.insert(
+            0, {"role": "user", "content": f"Reference files:\n{_SENTINEL}"}
+        )
+    return rendered_messages
+
+
 def _apply_chat_template(
     tokenizer: Any,
     messages: list[dict[str, Any]],
     *,
     add_generation_prompt: bool = False,
     continue_final_message: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> str:
     kwargs: dict[str, Any] = {
         "tokenize": False,
@@ -340,6 +370,12 @@ def _apply_chat_template(
     }
     if continue_final_message:
         kwargs["continue_final_message"] = True
+    if tools:
+        kwargs["tools"] = tools
+    if chat_template_kwargs:
+        kwargs.update(chat_template_kwargs)
+    if "reasoning_effort" in kwargs:
+        return tokenizer.apply_chat_template(messages, **kwargs)
     for effort in ("none", "low", None):
         try:
             if effort is not None:
@@ -392,53 +428,69 @@ def _question_tail_ids(tokenizer: Any, question_text: str) -> list[int]:
     )
 
 
-def _chat_tail_ids(tokenizer: Any, messages: list[dict[str, Any]]) -> list[int]:
-    rendered_messages: list[dict[str, Any]] = []
-    injected = False
-    for msg in messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        if not isinstance(content, str):
-            content = "".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict) and part.get("type") in ("text", "input_text")
-            )
-        if not injected and role == "user":
-            rendered_messages.append(
-                {
-                    "role": "user",
-                    "content": f"Reference files:\n{_SENTINEL}\n\n{content}",
-                }
-            )
-            injected = True
-        else:
-            rendered_messages.append({"role": role, "content": content})
-    if not injected:
-        rendered_messages.insert(
-            0, {"role": "user", "content": f"Reference files:\n{_SENTINEL}"}
-        )
+def _render_chat_with_sentinel(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    rendered_messages = inject_segment_sentinel(messages)
     if not _has_chat_template(tokenizer):
-        parts = [f"{m['role']}: {m['content']}" for m in rendered_messages]
+        parts = [f"{m['role']}: {m.get('content', '')}" for m in rendered_messages]
         rendered = "\n".join(parts)
         if rendered_messages[-1].get("role") != "assistant":
             rendered += "\nassistant:"
-        return list(
-            tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
+    else:
+        needs_gen = rendered_messages[-1].get("role") != "assistant"
+        template_str = getattr(tokenizer, "chat_template", "") or ""
+        is_inkling_tmpl = "<|message_model|>" in template_str
+        rendered = _apply_chat_template(
+            tokenizer,
+            rendered_messages,
+            add_generation_prompt=needs_gen and not is_inkling_tmpl,
+            tools=tools,
+            chat_template_kwargs=chat_template_kwargs,
         )
-    needs_gen = rendered_messages[-1].get("role") != "assistant"
-    template_str = getattr(tokenizer, "chat_template", "") or ""
-    is_inkling_tmpl = "<|message_model|>" in template_str
-    rendered = _apply_chat_template(
+        if needs_gen and is_inkling_tmpl:
+            rendered += "<|message_model|><|content_text|>"
+    prefix_text, tail_text = rendered.split(_SENTINEL, 1)
+    return prefix_text, tail_text
+
+
+def _chat_prefix_and_tail_ids(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
+) -> tuple[list[int], list[int]]:
+    prefix_text, tail_text = _render_chat_with_sentinel(
         tokenizer,
-        rendered_messages,
-        add_generation_prompt=needs_gen and not is_inkling_tmpl,
+        messages,
+        tools=tools,
+        chat_template_kwargs=chat_template_kwargs,
     )
-    if needs_gen and is_inkling_tmpl:
-        rendered += "<|message_model|><|content_text|>"
-    return list(
-        tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
+    return (
+        list(tokenizer.encode(prefix_text, add_special_tokens=False)),
+        list(tokenizer.encode(tail_text, add_special_tokens=False)),
     )
+
+
+def _chat_tail_ids(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
+) -> list[int]:
+    _, tail_text = _render_chat_with_sentinel(
+        tokenizer,
+        messages,
+        tools=tools,
+        chat_template_kwargs=chat_template_kwargs,
+    )
+    return list(tokenizer.encode(tail_text, add_special_tokens=False))
 
 
 def _stop_token_ids(tokenizer: Any) -> set[int]:
@@ -1256,6 +1308,9 @@ class KVSegmentStore:
         self._segments: OrderedDict[str, KVSegment] = OrderedDict()
         self._disk_entries: OrderedDict[str, int] = OrderedDict()
         self._sinks: dict[tuple[str, str], tuple[int, list]] = {}
+        self._custom_sinks: OrderedDict[tuple[str, str], tuple[int, list]] = (
+            OrderedDict()
+        )
         self._mounted_prefixes: OrderedDict[
             tuple[str, tuple[str, ...], str, int], tuple[list, int, int]
         ] = OrderedDict()
@@ -1282,6 +1337,38 @@ class KVSegmentStore:
         result = (len(sink_ids), sink_cache)
         with self._lock:
             self._sinks[sink_key] = result
+        return result
+
+    def _get_or_build_custom_sink(
+        self,
+        inner: Any,
+        tokenizer: Any,
+        model_key: str,
+        frame: str,
+        custom_sink_ids: list[int],
+    ) -> tuple[int, list]:
+        if not custom_sink_ids:
+            return self._get_or_build_sink(inner, tokenizer, model_key, frame)
+        default_ids = _sink_prefix_ids(tokenizer)
+        if custom_sink_ids == default_ids:
+            return self._get_or_build_sink(inner, tokenizer, model_key, frame)
+        digest = hashlib.sha256(
+            np.asarray(custom_sink_ids, dtype=np.int32).tobytes()
+        ).hexdigest()
+        key = (model_key, digest)
+        with self._lock:
+            cached = self._custom_sinks.get(key)
+            if cached is not None:
+                self._custom_sinks.move_to_end(key)
+                return cached
+        sink_cache = inner.make_cache()
+        _prefill_tokens(inner, custom_sink_ids, sink_cache)
+        result = (len(custom_sink_ids), sink_cache)
+        with self._lock:
+            self._custom_sinks[key] = result
+            self._custom_sinks.move_to_end(key)
+            while len(self._custom_sinks) > _MAX_CUSTOM_SINKS:
+                self._custom_sinks.popitem(last=False)
         return result
 
     def _disk_paths(self, disk_dir: Path, segment_id: str) -> tuple[Path, Path]:
@@ -1909,8 +1996,9 @@ class KVSegmentStore:
         trailing_tokens: int = 0,
         separators: bool = False,
         replay_tokens: int = 0,
+        custom_sink_ids: list[int] | None = None,
     ) -> tuple[list, list[int], int, int]:
-        """Stitch segments into an Inkling 2 cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
+        """Stitch segments into a NoPE KV cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
         if not segment_ids:
             raise ValueError("segments must be a non-empty list")
         segments: list[KVSegment] = []
@@ -1925,7 +2013,14 @@ class KVSegmentStore:
             raise SegmentMissingError(missing)
 
         inner = _unwrap_inkling(model)
-        sink_len, sink_cache = self._get_or_build_sink(inner, tokenizer, model_key, frame)
+        if custom_sink_ids is not None:
+            sink_len, sink_cache = self._get_or_build_custom_sink(
+                inner, tokenizer, model_key, frame, custom_sink_ids
+            )
+        else:
+            sink_len, sink_cache = self._get_or_build_sink(
+                inner, tokenizer, model_key, frame
+            )
         global_indices = _global_kv_indices(inner)
         global_set = set(global_indices)
         window = _sliding_window_size(inner)
@@ -2506,10 +2601,17 @@ class KVSegmentStore:
         adapter: ResidentInklingAdapter | None = None,
         separators: bool = False,
         replay_tokens: int = 0,
+        tools: list[dict[str, Any]] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Generate a chat completion over stitched Inkling 2 segments."""
+        """Generate a chat completion over stitched NoPE KV segments."""
         inner = _unwrap_inkling(model)
-        tail_ids = _chat_tail_ids(tokenizer, messages)
+        prefix_ids, tail_ids = _chat_prefix_and_tail_ids(
+            tokenizer,
+            messages,
+            tools=tools,
+            chat_template_kwargs=chat_template_kwargs,
+        )
         cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
             inner,
             tokenizer,
@@ -2519,6 +2621,7 @@ class KVSegmentStore:
             trailing_tokens=len(tail_ids),
             separators=separators,
             replay_tokens=replay_tokens,
+            custom_sink_ids=prefix_ids,
         )
         # Invariant: mounted segments and sliding-window reprefill run under W_0;
         # optional suffix aLoRA activates only on the chat tail and decode tokens.

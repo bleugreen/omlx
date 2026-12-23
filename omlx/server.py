@@ -208,6 +208,8 @@ from .cache.kv_segments import (
     InklingSegmentStore,
     KVSegmentStore,
     SegmentMissingError,
+    _SENTINEL,
+    inject_segment_sentinel,
     is_inkling_model,
     is_segment_model,
 )
@@ -5160,6 +5162,14 @@ async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest
             {"role": m.role, "content": m.content if m.content is not None else ""}
             for m in request.messages
         ]
+        tools_for_template = _resolve_template_tools(request, engine, model_key)
+        template_tools = (
+            convert_tools_for_template(tools_for_template)
+            if tools_for_template
+            else None
+        )
+        ms = get_model_settings_for_request(request.model)
+        merged_ct_kwargs, _ = _merge_chat_template_kwargs(request, ms)
         start_time = time.perf_counter()
         loop = asyncio.get_running_loop()
 
@@ -5181,6 +5191,8 @@ async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest
                 top_p=1.0 if request.top_p is None else float(request.top_p),
                 stop=request.stop,
                 adapter=adapter_obj,
+                tools=template_tools,
+                chat_template_kwargs=merged_ct_kwargs or None,
             )
 
         try:
@@ -5908,8 +5920,8 @@ async def create_chat_completion(
 
     if is_markitdown_model(request.model):
         return await _create_markitdown_chat_completion(request, http_request)
-    if request.segments is not None:
-        return await _create_inkling_segment_chat_completion(request)
+    if request.segments is not None and not request.segments:
+        raise HTTPException(status_code=400, detail="segments must not be empty")
 
     request = await _preprocess_markitdown_files_for_llm(request)
 
@@ -5930,6 +5942,32 @@ async def create_chat_completion(
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
         serving_attribution = _serving_attribution(resolved_model, request.model)
+
+        segment_model = None
+        segment_ids: list[str] | None = None
+        if request.segments is not None:
+            segment_model = _require_segment_model(
+                engine, "Mounted segments require an Inkling 2 or Muse Glimmer model."
+            )
+            # Dynamic resident Inkling aLoRA adapters and non-Scheduler test
+            # engines keep the direct synchronous fallback. Real BatchedEngine /
+            # VLMBatchedEngine instances route through Scheduler/BatchGenerator
+            # so mounted chat gets DFlash-2, OpenAI tools/tool_calls, reasoning
+            # parsing, and true token-by-token SSE streaming.
+            if request.adapter is not None or type(engine) not in (
+                BatchedEngine,
+                VLMBatchedEngine,
+            ):
+                await lease.release()
+                return await _create_inkling_segment_chat_completion(request)
+            segment_ids = [str(s) for s in request.segments]
+            store = get_segment_store()
+            missing = store.missing_segments(
+                resolved_model, segment_ids, request.segment_frame
+            )
+            if missing:
+                await lease.release()
+                return JSONResponse(status_code=409, content={"missing": missing})
 
         # Get per-model settings
         max_tool_result_tokens = None
@@ -6031,11 +6069,16 @@ async def create_chat_completion(
             unsupported_mid_system_policy=_unsupported_mid_system_policy(),
         )
         # Validate context window before sending to model
+        prompt_messages = (
+            inject_segment_sentinel(messages)
+            if segment_ids is not None
+            else messages
+        )
         try:
             num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
                 engine,
                 _prepare_chat_prompt_for_request,
-                messages,
+                prompt_messages,
                 tools_for_template,
                 chat_template_kwargs=merged_ct_kwargs or None,
                 is_partial=is_partial,
@@ -6044,6 +6087,71 @@ async def create_chat_completion(
             if _is_chat_template_error(e):
                 raise HTTPException(status_code=400, detail=f"Chat template error: {e}")
             raise
+
+        prebuilt_segment_kwargs: dict[str, object] = {}
+        if segment_ids is not None and prepared_prompt is not None:
+            rendered_text = prepared_prompt[0]
+            if _SENTINEL not in rendered_text:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Chat template dropped mounted segment sentinel.",
+                )
+            prefix_text, tail_text = rendered_text.split(_SENTINEL, 1)
+            prefix_ids = list(
+                engine.tokenizer.encode(prefix_text, add_special_tokens=False)
+            )
+            tail_ids = list(
+                engine.tokenizer.encode(tail_text, add_special_tokens=False)
+            )
+            store = get_segment_store()
+            loop = asyncio.get_running_loop()
+            try:
+                (
+                    mounted_cache,
+                    reprefill_ids,
+                    _mounted_total,
+                    reused_tokens,
+                ) = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    lambda: store.assemble_cache(
+                        segment_model,
+                        engine.tokenizer,
+                        resolved_model,
+                        segment_ids,
+                        frame=request.segment_frame,
+                        trailing_tokens=len(tail_ids),
+                        custom_sink_ids=prefix_ids,
+                    ),
+                )
+            except SegmentMissingError as e:
+                await lease.release()
+                return JSONResponse(status_code=409, content={"missing": e.missing})
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+
+            remaining_tokens = list(reprefill_ids) + tail_ids
+            if not remaining_tokens:
+                remaining_tokens = (
+                    prefix_ids[-1:]
+                    if prefix_ids
+                    else list(engine.tokenizer.encode("\n", add_special_tokens=False))
+                )
+            pad_len = max(0, reused_tokens - len(prefix_ids))
+            full_prompt_ids = prefix_ids + ([0] * pad_len) + remaining_tokens
+            num_prompt_tokens = len(full_prompt_ids)
+            prepared_prompt = (
+                prepared_prompt._replace(prompt=tail_text, token_ids=full_prompt_ids)
+                if hasattr(prepared_prompt, "_replace")
+                else (tail_text, full_prompt_ids)
+            )
+            prebuilt_segment_kwargs = {
+                "prebuilt_prompt_cache": mounted_cache,
+                "prebuilt_cached_tokens": reused_tokens,
+                "prebuilt_remaining_tokens": remaining_tokens,
+                "skip_cache_store": True,
+                "bypass_prefix_cache": True,
+            }
+
         validate_context_window(num_prompt_tokens, request.model)
 
         _validate_sampling_params(request)
@@ -6112,6 +6220,8 @@ async def create_chat_completion(
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
+        if prebuilt_segment_kwargs:
+            chat_kwargs.update(prebuilt_segment_kwargs)
 
         # Add compiled grammar for logit-level structured output.
         # When a reasoning_parser is configured, the structural tag includes
@@ -9106,6 +9216,8 @@ async def create_anthropic_message(
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
+        if prebuilt_segment_kwargs:
+            chat_kwargs.update(prebuilt_segment_kwargs)
 
         # Add stop sequences. Thinking comes back as its own block, so they
         # skip it (#3943).
@@ -9921,6 +10033,8 @@ async def create_response(
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
+        if prebuilt_segment_kwargs:
+            chat_kwargs.update(prebuilt_segment_kwargs)
 
         # Add compiled grammar for logit-level structured output.
         if compiled_grammar is not None:

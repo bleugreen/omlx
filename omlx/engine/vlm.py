@@ -5416,6 +5416,9 @@ class VLMBatchedEngine(BaseEngine):
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            prebuilt_prompt_cache=kwargs.get("prebuilt_prompt_cache"),
+            prebuilt_cached_tokens=int(kwargs.get("prebuilt_cached_tokens", 0) or 0),
+            prebuilt_remaining_tokens=kwargs.get("prebuilt_remaining_tokens"),
             **specprefill_kwargs,
         )
 
@@ -5546,6 +5549,9 @@ class VLMBatchedEngine(BaseEngine):
                 kwargs.get("benchmark_ane_sequence_length", 0) or 0
             ),
             tools=tools,
+            prebuilt_prompt_cache=kwargs.get("prebuilt_prompt_cache"),
+            prebuilt_cached_tokens=int(kwargs.get("prebuilt_cached_tokens", 0) or 0),
+            prebuilt_remaining_tokens=kwargs.get("prebuilt_remaining_tokens"),
             **specprefill_kwargs,
         )
 
@@ -5763,7 +5769,11 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
         prepared = kwargs.get("_prepared_prompt")
-        if prepared is not None:
+        if kwargs.get("prebuilt_prompt_cache") is not None and kwargs.get(
+            "prebuilt_remaining_tokens"
+        ):
+            num_tokens = len(kwargs["prebuilt_remaining_tokens"])
+        elif prepared is not None:
             num_tokens = len(prepared[1])
         else:
             text_messages, template_tools = self._escape_request_media_tokens(

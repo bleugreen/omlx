@@ -2159,3 +2159,245 @@ def test_kv_segment_store_rename_aliases_and_remote_sync_endpoints(tmp_path, mon
     )
     assert out2["cached_tokens"] > 0
     assert downstream.stats()["upstream_fetches"] == 1
+
+
+def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
+    tmp_path, monkeypatch
+):
+    from omlx.cache.kv_segments import KVSegmentStore, _SENTINEL
+    from omlx.engine.base import GenerationOutput
+    from omlx.request import Request, SamplingParams
+    from omlx.scheduler import Scheduler
+
+    class _ToolAwareTokenizer(_TinyInklingTokenizer):
+        chat_template = "tool-aware"
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tools=None,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            reasoning_effort="none",
+        ):
+            del tokenize, reasoning_effort
+            parts = ["<sys>"]
+            if tools:
+                names = ",".join(t["function"]["name"] for t in tools)
+                parts.append(f"<tools:{names}>")
+            for msg in messages:
+                parts.append(f"<{msg['role']}>{msg.get('content', '')}")
+                if not (continue_final_message and msg is messages[-1]):
+                    parts.append("</msg>")
+            if add_generation_prompt:
+                parts.append("<assistant>")
+            return "".join(parts)
+
+    model = _TinyInklingModel(window=8)
+    tok = _ToolAwareTokenizer()
+    store = KVSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg, built = store.build_segment(
+        model, tok, "tiny-seg", "src/auth.rs", "pub const SALT: u32 = 7;"
+    )
+    assert built is True
+
+    # Verify custom_sink_ids mounts system+tools prefix ahead of pre-packed segments
+    # and caches the custom sink across turns without re-packing seg.
+    custom_ids = tok.encode("<sys><tools:read_file><user>Reference files:\n")
+    cache1, _, total1, reused1 = store.assemble_cache(
+        model, tok, "tiny-seg", [seg.segment_id], custom_sink_ids=custom_ids
+    )
+    assert reused1 == len(custom_ids) + seg.tokens == total1
+    assert cache1[0].offset == reused1
+    assert len(store._custom_sinks) == 1
+    cache2, _, _, reused2 = store.assemble_cache(
+        model, tok, "tiny-seg", [seg.segment_id], custom_sink_ids=custom_ids
+    )
+    assert reused2 == reused1 and len(store._custom_sinks) == 1
+
+    # Verify Scheduler._prepare_prefix_cache_for_request preserves prebuilt prompt_cache
+    # without running prefix-cache lookup.
+    sched = Scheduler.__new__(Scheduler)
+    sched._prefix_cache_prepared = set()
+    req_obj = Request(
+        request_id="req-prebuilt",
+        prompt=[1, 2, 3, 4],
+        sampling_params=SamplingParams(max_tokens=4),
+        skip_cache_store=True,
+        bypass_prefix_cache=True,
+    )
+    req_obj.prompt_cache = cache2
+    req_obj.cached_tokens = reused2
+    req_obj.remaining_tokens = [3, 4]
+    sched._prepare_prefix_cache_for_request(req_obj)
+    assert "req-prebuilt" in sched._prefix_cache_prepared
+    assert req_obj.prompt_cache is cache2
+    assert req_obj.cached_tokens == reused2
+    assert req_obj.remaining_tokens == [3, 4]
+
+    # Verify POST /v1/chat/completions on BatchedEngine routes through the real
+    # create_chat_completion path, forwarding tools + prebuilt_prompt_cache +
+    # prebuilt_cached_tokens + prebuilt_remaining_tokens and returning tool_calls.
+    captured: dict[str, Any] = {}
+    engine = BatchedEngine.__new__(BatchedEngine)
+    engine._model_name = "tiny-seg"
+    engine._model = model
+    engine._tokenizer = tok
+    engine._loaded = True
+    engine._engine = None
+    engine.lora_adapters = None
+    engine._lora_default = None
+    engine.specprefill_draft_path = None
+    engine._grammar_compiler = None
+
+    def _prepare_chat_prompt(messages, tools=None, chat_template_kwargs=None, is_partial=None):
+        del chat_template_kwargs, is_partial
+        rendered = tok.apply_chat_template(
+            messages, tools=tools, add_generation_prompt=True
+        )
+        return rendered, tok.encode(rendered)
+
+    async def _preflight_chat(messages, tools=None, request_id=None, **kwargs):
+        del messages, tools, request_id
+        captured["preflight_remaining"] = kwargs.get("prebuilt_remaining_tokens")
+
+    async def _chat(messages, **kwargs):
+        captured["chat_messages"] = messages
+        captured["chat_kwargs"] = dict(kwargs)
+        return GenerationOutput(
+            text="",
+            prompt_tokens=len(kwargs["_prepared_prompt"][1]),
+            completion_tokens=6,
+            finish_reason="tool_calls",
+            cached_tokens=kwargs["prebuilt_cached_tokens"],
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "name": "read_file",
+                    "arguments": '{"path":"src/auth.rs"}',
+                }
+            ],
+        )
+
+    async def _stream_chat(messages, **kwargs):
+        captured["stream_kwargs"] = dict(kwargs)
+        yield GenerationOutput(
+            text="SALT is 7",
+            new_text="SALT is 7",
+            prompt_tokens=len(kwargs["_prepared_prompt"][1]),
+            completion_tokens=3,
+            finished=True,
+            finish_reason="stop",
+            cached_tokens=kwargs["prebuilt_cached_tokens"],
+        )
+
+    engine.prepare_chat_prompt = _prepare_chat_prompt
+    engine.preflight_chat = _preflight_chat
+    engine.chat = _chat
+    engine.stream_chat = _stream_chat
+
+    class _Pool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(
+                engine_type="llm",
+                model_context_length=32768,
+                preserve_thinking_default=False,
+                config_model_type="inkling2",
+            )
+
+        async def get_engine(self, model_id, **kwargs):
+            del model_id, kwargs
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+    monkeypatch.setattr(server._server_state, "engine_pool", _Pool())
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", store)
+    monkeypatch.setattr(server._server_state, "api_key", None)
+    monkeypatch.setattr(server._server_state, "settings_manager", None)
+
+    client = TestClient(server.app)
+    tools_payload = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+    ]
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "tiny-seg",
+            "segments": [seg.segment_id],
+            "tools": tools_payload,
+            "tool_choice": "auto",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Inspect src/auth.rs"},
+            ],
+            "max_tokens": 32,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    assert body["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "read_file"
+    assert body["usage"]["prompt_tokens_details"]["cached_tokens"] > seg.tokens
+
+    ck = captured["chat_kwargs"]
+    assert ck["prebuilt_prompt_cache"] is not None
+    assert ck["prebuilt_cached_tokens"] > seg.tokens
+    assert ck["skip_cache_store"] is True
+    assert ck["bypass_prefix_cache"] is True
+    assert ck["tools"] is not None and ck["tools"][0]["function"]["name"] == "read_file"
+    assert _SENTINEL not in ck["_prepared_prompt"][0]
+    assert captured["preflight_remaining"] == ck["prebuilt_remaining_tokens"]
+
+    # tool_choice="none" keeps tools uncallable and suppresses tool calling.
+    resp_none = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "tiny-seg",
+            "segments": [seg.segment_id],
+            "tools": tools_payload,
+            "tool_choice": "none",
+            "messages": [{"role": "user", "content": "What is SALT?"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+    )
+    assert resp_none.status_code == 200
+    assert "SALT is 7" in resp_none.text
+    sk = captured["stream_kwargs"]
+    assert "tools" not in sk
+    assert sk["prebuilt_prompt_cache"] is not None
+
+    # Missing segment returns 409 before scheduling.
+    resp_409 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "tiny-seg",
+            "segments": ["missing-seg"],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp_409.status_code == 409
+    assert resp_409.json() == {"missing": ["missing-seg"]}

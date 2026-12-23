@@ -12001,6 +12001,9 @@ class Scheduler:
     ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
+        if request.prompt_cache is not None:
+            self._prefix_cache_prepared.add(request.request_id)
+            return
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -12372,7 +12375,8 @@ class Scheduler:
         # change cached_tokens. With a block-aware cache, the in-stream
         # _preflight_memory_check runs after lookup with the final cache state.
         if self.block_aware_cache is None:
-            request.remaining_tokens = request.prompt_token_ids
+            if request.remaining_tokens is None:
+                request.remaining_tokens = request.prompt_token_ids
             try:
                 self.preflight_or_raise(
                     num_prompt_tokens=request.num_prompt_tokens,

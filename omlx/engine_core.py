@@ -829,6 +829,9 @@ class EngineCore:
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
         adapter: str | None = None,
+        prebuilt_prompt_cache: Optional[List[Any]] = None,
+        prebuilt_cached_tokens: int = 0,
+        prebuilt_remaining_tokens: Optional[List[int]] = None,
     ) -> str:
         """
         Add a request for processing.
@@ -855,6 +858,7 @@ class EngineCore:
         if sampling_params is None:
             sampling_params = SamplingParams()
 
+        has_prebuilt = prebuilt_prompt_cache is not None
         request = Request(
             request_id=request_id,
             prompt=prompt,
@@ -868,12 +872,18 @@ class EngineCore:
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
-            skip_cache_store=skip_cache_store,
-            bypass_prefix_cache=bypass_prefix_cache,
+            skip_cache_store=True if has_prebuilt else skip_cache_store,
+            bypass_prefix_cache=True if has_prebuilt else bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,
         )
+        if has_prebuilt:
+            request.prompt_cache = prebuilt_prompt_cache
+            request.cached_tokens = max(0, int(prebuilt_cached_tokens))
+            request.packed_prefill_excluded = True
+            if prebuilt_remaining_tokens is not None:
+                request.remaining_tokens = list(prebuilt_remaining_tokens)
 
         # SpecPrefill: resolve per-request settings.
         # The scheduler checks _specprefill_enabled to decide whether to score.
