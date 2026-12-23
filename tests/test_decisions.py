@@ -600,3 +600,48 @@ def test_systemone_large_questions_compose_multiple_rounds(kind):
     assert result["input_tokens"] == sum(
         len(call["messages"][0]["content"]) for call in engine.calls
     )
+
+
+def test_build_answer_probabilities_sum_to_one_and_emit_legal_mass():
+    from omlx.api.decisions_models import ChoiceQuestion, DecisionChoiceOption
+
+    q = ChoiceQuestion(
+        type="choice",
+        name="verdict",
+        instructions="Does this break?",
+        choices=[
+            DecisionChoiceOption(value="YES"),
+            DecisionChoiceOption(value="NO"),
+            DecisionChoiceOption(value="UNKNOWN"),
+        ],
+    )
+    for raw in (
+        [1 / 3, 1 / 3, 1 / 3],
+        [0.33334, 0.33334, 0.33332],
+        [0.53334, 0.20334, 0.26332],
+        [0.99996, 0.00002, 0.00002],
+        [0.00004, 0.49998, 0.49998],
+    ):
+        ans = decisions.build_answer(q, raw, legal_mass=0.875)
+        total = sum(item["probability"] for item in ans["probabilities"])
+        assert abs(total - 1.0) < 1e-6, f"sum drift for {raw}: {total}"
+        assert ans["legal_mass"] == pytest.approx(0.875, abs=1e-9)
+
+    # Standard decide() -> systemone_answers() propagates legal_mass on choice answers.
+    engine = _FakeChatEngine(lambda text, letters: [2.0, 0.5, -1.0], background=0.0)
+    s1_req = _systemone(
+        verdict={
+            "type": "choice",
+            "instructions": "Verdict?",
+            "criteria": {"YES": "yes", "NO": "no", "UNKNOWN": "unk"},
+        }
+    )
+    res = asyncio.run(
+        decisions.decide(
+            engine, decisions.decisions_request(s1_req), False, require_answer=False
+        )
+    )
+    s1 = decisions.systemone_answers(s1_req, res["answers"])["verdict"]
+    assert "legal_mass" in s1
+    assert 0.0 < s1["legal_mass"] < 1.0
+    assert abs(sum(s1["probabilities"].values()) - 1.0) < 1e-6

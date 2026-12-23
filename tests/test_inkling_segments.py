@@ -2401,3 +2401,218 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     )
     assert resp_409.status_code == 409
     assert resp_409.json() == {"missing": ["missing-seg"]}
+
+
+def test_frame24_chat_direct_legal_mass_prefix_reuse_and_clear_cache(
+    tmp_path, monkeypatch
+):
+    from omlx.api.decisions import decisions_request, systemone_answers
+    from omlx.api.systemone_models import SystemOneRequest
+    from omlx.cache.inkling_segments import (
+        FRAME_CHAT_DIRECT,
+        _build_tail_inputs,
+        _chat_direct_tail_ids,
+    )
+    from omlx.cache.kv_segments import KVSegmentStore
+
+    class _InklingFrame24Tokenizer:
+        chat_template = "<|message_user|><|content_text|><|end_message|><|message_model|><|content_text|>"
+        _SPECIAL = {
+            "<|unused_200053|>": 120,
+            "<|end_message|>": 121,
+            "<|message_model|>": 122,
+            "<|content_text|>": 123,
+            "YES": 124,
+            "NO": 125,
+            "UNKNOWN": 126,
+        }
+
+        def __init__(self):
+            self.encoded_texts: list[str] = []
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            self.encoded_texts.append(text)
+            if text in self._SPECIAL:
+                return [self._SPECIAL[text]]
+            ids: list[int] = []
+            i = 0
+            while i < len(text):
+                matched = False
+                for tok_s, tid in self._SPECIAL.items():
+                    if text.startswith(tok_s, i):
+                        ids.append(tid)
+                        i += len(tok_s)
+                        matched = True
+                        break
+                if not matched:
+                    ids.append(ord(text[i]) % 110 + 1)
+                    i += 1
+            return ids
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+            del skip_special_tokens
+            return "".join(chr((i - 1) % 95 + 32) for i in ids)
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            reasoning_effort="none",
+        ):
+            del tokenize, add_generation_prompt, continue_final_message, reasoning_effort
+            out = []
+            for m in messages:
+                out.append(f"<|message_{m['role']}|><|content_text|>{m['content']}<|end_message|>")
+            return "".join(out)
+
+    class _TinyHiddenModel(_TinyInklingModel):
+        """Model exposing .model() + .lm_head + ._softcap + ._vocab_bias like Inkling 2."""
+
+        def __init__(self):
+            super().__init__(vocab=128, head_dim=64, window=8)
+            self.lm_head = nn.Linear(64, 128, bias=False)
+            self._softcap = 30.0
+            self._vocab_bias = mx.where(mx.arange(128) < 127, 0.0, -mx.inf).astype(
+                mx.float32
+            )
+            # Bias YES/NO/UNKNOWN rows strongly so legal_mass is well-defined & testable.
+            w = mx.zeros((128, 64), dtype=mx.bfloat16)
+            w[124] = mx.ones((64,), dtype=mx.bfloat16) * 0.5  # YES
+            w[125] = mx.ones((64,), dtype=mx.bfloat16) * 0.2  # NO
+            w[126] = mx.ones((64,), dtype=mx.bfloat16) * 0.1  # UNKNOWN
+            self.lm_head.weight = w
+            mx.eval(self.lm_head.weight, self._vocab_bias)
+
+            owner = self
+
+            class _CallableBody(_TinyInklingBody):
+                def __call__(self, inputs, cache=None, *args, **kwargs):
+                    del args, kwargs
+                    x = owner.embed[inputs]
+                    k_in = x[:, None, :, :]
+                    if cache is not None:
+                        c0 = cache[0]
+                        if hasattr(c0, "update_and_fetch"):
+                            _, v_all = c0.update_and_fetch(k_in, k_in)
+                        else:
+                            pv = mx.broadcast_to(
+                                c0.values,
+                                (x.shape[0], *c0.values.shape[1:]),
+                            )
+                            v_all = mx.concatenate([pv, k_in], axis=2)
+                        ctx = mx.mean(v_all, axis=2)
+                        return x + 0.2 * ctx
+                    return x
+
+            self.model = _CallableBody(window=8)
+
+        def logits_from_hidden(self, h):
+            logits = self.lm_head(h).astype(mx.float32)
+            logits = self._softcap * mx.tanh(logits / self._softcap)
+            return logits + self._vocab_bias
+
+    model = _TinyHiddenModel()
+    tok = _InklingFrame24Tokenizer()
+
+    # 1. _build_tail_inputs omits leading '\n' before <|unused_200053|> in frame/2.4.
+    tail_24, _ = _build_tail_inputs(
+        model, tok, "<|unused_200053|>\ndiff +1", None, frame=FRAME_CHAT_DIRECT
+    )
+    assert tail_24[0] == 120, f"Expected bridge token first without leading newline, got {tail_24[:3]}"
+    tail_default, _ = _build_tail_inputs(
+        model, tok, "<|unused_200053|>\ndiff +1", None
+    )
+    assert tail_default[0] != 120
+
+    # 2. _chat_direct_tail_ids emits exact chat_direct prompt with no Options: A/B/C and no Answer:.
+    tok.encoded_texts.clear()
+    q_ids = _chat_direct_tail_ids(
+        tok,
+        "Does this diff break tests?",
+        [("YES", "breaks"), ("NO", "safe"), ("UNKNOWN", "unclear")],
+    )
+    rendered_q = tok.encoded_texts[-1]
+    assert "Question: Does this diff break tests?" in rendered_q
+    assert "Answer with exactly one word: YES, NO, or UNKNOWN.<|end_message|><|message_model|><|content_text|>" in rendered_q
+    assert "Options:" not in rendered_q
+    assert "Answer:" not in rendered_q
+    assert q_ids[-3:] == [121, 122, 123]
+
+    # 3. Clear-cache tracking + mounted prefix reuse across non-empty trailing_text calls.
+    clear_calls = []
+    real_clear = mx.clear_cache
+
+    def _counting_clear():
+        clear_calls.append(1)
+        real_clear()
+
+    monkeypatch.setattr(mx, "clear_cache", _counting_clear)
+
+    store = KVSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg, _ = store.build_segment(
+        model, tok, "instinct-test", "src/lib.rs", "pub fn f() {}", frame=FRAME_CHAT_DIRECT
+    )
+    assert len(clear_calls) >= 1
+
+    assemble_calls = []
+    orig_assemble = store.assemble_cache
+
+    def _counting_assemble(*args, **kwargs):
+        assemble_calls.append(1)
+        return orig_assemble(*args, **kwargs)
+
+    monkeypatch.setattr(store, "assemble_cache", _counting_assemble)
+
+    s1_req = SystemOneRequest.model_validate(
+        {
+            "model": "instinct-test",
+            "state": {
+                "segments": [seg.segment_id],
+                "frame": FRAME_CHAT_DIRECT,
+                "text": "<|unused_200053|>\n--- a/src/lib.rs\n+pub fn g() {}",
+            },
+            "questions": {
+                "verdict": {
+                    "type": "choice",
+                    "instructions": "Does this change break tests?",
+                    "criteria": {"YES": "break", "NO": "safe", "UNKNOWN": "unk"},
+                }
+            },
+        }
+    )
+    d_req = decisions_request(s1_req)
+    clear_before = len(clear_calls)
+    out1 = store.decide_segments(
+        model,
+        tok,
+        "instinct-test",
+        [seg.segment_id],
+        d_req.questions,
+        trailing_text="<|unused_200053|>\n+ unit 1 diff",
+        frame=FRAME_CHAT_DIRECT,
+    )
+    assert len(clear_calls) > clear_before
+    assert len(assemble_calls) == 1
+
+    # Second call with a DIFFERENT diff over the same segments reuses _mounted_prefixes!
+    out2 = store.decide_segments(
+        model,
+        tok,
+        "instinct-test",
+        [seg.segment_id],
+        d_req.questions,
+        trailing_text="<|unused_200053|>\n+ unit 2 diff",
+        frame=FRAME_CHAT_DIRECT,
+    )
+    assert len(assemble_calls) == 1, "Expected _mounted_prefixes reuse with non-empty tail_ids"
+
+    # 4. Verify legal_mass & exact sum-to-1.0 in SystemOne choice output.
+    s1_ans = systemone_answers(s1_req, out1["answers"])["verdict"]
+    assert "legal_mass" in s1_ans
+    assert 0.0 < s1_ans["legal_mass"] <= 1.0
+    assert abs(sum(s1_ans["probabilities"].values()) - 1.0) < 1e-6
+    assert out2["answers"][0]["legal_mass"] > 0.0

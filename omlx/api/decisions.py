@@ -180,6 +180,38 @@ class _Readout:
     probs: list[float] | None
     prompt_tokens: int
     cached_tokens: int
+    legal_mass: float | None = None
+
+
+def _round4_sum1(probs: list[float]) -> list[float]:
+    """Largest-remainder 4-decimal rounding guaranteed to sum to 1.0."""
+    if not probs:
+        return []
+    arr = np.clip(np.asarray(probs, dtype=np.float64), 0.0, None)
+    total = float(arr.sum())
+    if total <= 0.0:
+        scaled = np.full(len(probs), 10000.0 / len(probs), dtype=np.float64)
+    else:
+        scaled = (arr / total) * 10000.0
+    floors = np.floor(scaled).astype(np.int64)
+    remainder = 10000 - int(floors.sum())
+    if remainder > 0:
+        fracs = scaled - floors
+        order = sorted(
+            range(len(probs)),
+            key=lambda i: (-float(fracs[i]), -float(arr[i]), i),
+        )
+        for idx in order[:remainder]:
+            floors[idx] += 1
+    elif remainder < 0:
+        fracs = scaled - floors
+        order = sorted(
+            (i for i in range(len(probs)) if floors[i] > 0),
+            key=lambda i: (float(fracs[i]), float(arr[i]), -i),
+        )
+        for idx in order[:-remainder]:
+            floors[idx] -= 1
+    return [round(int(v) / 10000.0, 4) for v in floors]
 
 
 async def _readout(
@@ -214,12 +246,13 @@ async def _readout(
     tokens = output.prompt_tokens, output.cached_tokens
     scores = np.asarray(capture.logprobs, dtype=np.float64)
     if not np.isfinite(scores).any():
-        return _Readout(None, *tokens)
+        return _Readout(None, *tokens, legal_mass=0.0)
     top = scores[np.isfinite(scores)].max()
     weights = np.exp(scores - top)
-    if require_answer and np.exp(top) * weights.sum() < MIN_LETTER_MASS:
-        return _Readout(None, *tokens)
-    return _Readout((weights / weights.sum()).tolist(), *tokens)
+    legal_mass = float(np.clip(np.exp(top) * weights.sum(), 0.0, 1.0))
+    if require_answer and legal_mass < MIN_LETTER_MASS:
+        return _Readout(None, *tokens, legal_mass=legal_mass)
+    return _Readout((weights / weights.sum()).tolist(), *tokens, legal_mass=legal_mass)
 
 
 async def _readout_options(
@@ -277,15 +310,18 @@ async def _answer_question(
     probs, readouts = await _readout_options(
         chat, parts, multimodal, letter_ids, instructions, options, require_answer
     )
+    legal_mass = readouts[-1].legal_mass if readouts else None
     answer = (
         {"type": "refusal", "name": question.name}
         if probs is None
-        else build_answer(question, probs)
+        else build_answer(question, probs, legal_mass=legal_mass)
     )
     return answer, readouts
 
 
-def build_answer(question: Any, probs: list[float]) -> dict:
+def build_answer(
+    question: Any, probs: list[float], *, legal_mass: float | None = None
+) -> dict:
     """Answer object for option probabilities in the question's order."""
     if isinstance(question, PredicateQuestion):
         return {
@@ -293,25 +329,29 @@ def build_answer(question: Any, probs: list[float]) -> dict:
             "name": question.name,
             "probability": round4(probs[0]),
         }
+    rounded = _round4_sum1(probs)
     if isinstance(question, ChoiceQuestion):
         best = int(np.argmax(probs))
-        return {
+        ans = {
             "type": "choice",
             "name": question.name,
             "choice": question.choices[best].value,
             "probabilities": [
-                {"value": c.value, "probability": round4(p)}
-                for c, p in zip(question.choices, probs, strict=True)
+                {"value": c.value, "probability": p}
+                for c, p in zip(question.choices, rounded, strict=True)
             ],
             "confidence": round4(choice_confidence(probs)),
         }
+        if legal_mass is not None:
+            ans["legal_mass"] = float(np.clip(legal_mass, 0.0, 1.0))
+        return ans
     return {
         "type": "score",
         "name": question.name,
         "score": round4(sum(i * p for i, p in enumerate(probs))),
         "probabilities": [
-            {"value": i, "label": level.label, "probability": round4(p)}
-            for i, (level, p) in enumerate(zip(question.levels, probs, strict=True))
+            {"value": i, "label": level.label, "probability": p}
+            for i, (level, p) in enumerate(zip(question.levels, rounded, strict=True))
         ],
         "confidence": round4(score_confidence(probs)),
     }
@@ -540,12 +580,15 @@ def systemone_answers(request: SystemOneRequest, answers: list[dict]) -> dict:
         if question.type == "noul":
             result[name] = {"type": "noul", "noul": probs[0]}
         elif question.type == "choice":
-            result[name] = {
+            entry = {
                 "type": "choice",
                 "choice": answer["choice"],
                 "confidence": answer["confidence"],
                 "probabilities": dict(zip(question.criteria, probs, strict=True)),
             }
+            if "legal_mass" in answer and answer["legal_mass"] is not None:
+                entry["legal_mass"] = float(answer["legal_mass"])
+            result[name] = entry
         else:
             result[name] = {
                 "type": "score",

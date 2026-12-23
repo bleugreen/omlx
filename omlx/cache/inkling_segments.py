@@ -51,6 +51,7 @@ from .inkling_rht_codec import (
 )
 
 DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
+FRAME_CHAT_DIRECT = "frame/2.4"
 CODEC_AFFINE4_G64 = "affine4_g64"
 CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
 DEFAULT_SEGMENT_CODEC = CODEC_AFFINE4_G64
@@ -399,6 +400,77 @@ def _sink_prefix_ids(tokenizer: Any) -> list[int]:
     )
     return list(
         tokenizer.encode(rendered.split(_SENTINEL, 1)[0], add_special_tokens=False)
+    )
+
+
+def _chat_direct_option_words(options: list[tuple[Any, str]]) -> list[str]:
+    words: list[str] = []
+    for value, _ in options:
+        if value is True:
+            words.append("YES")
+        elif value is False:
+            words.append("NO")
+        else:
+            words.append(str(value).strip().upper())
+    return words
+
+
+def _word_option_token_ids(tokenizer: Any, words: list[str]) -> list[list[int]]:
+    """Resolve each chat_direct option word (e.g. YES/NO/UNKNOWN) to its token ID."""
+    result: list[list[int]] = []
+    seen: set[int] = set()
+    for word in words:
+        ids = list(tokenizer.encode(word, add_special_tokens=False))
+        if not ids:
+            raise ValueError(f"Option word {word!r} produced zero tokens")
+        tid = int(ids[0])
+        if tid in seen:
+            raise ValueError(
+                f"Option word {word!r} collides on token id {tid} with another option"
+            )
+        seen.add(tid)
+        result.append([tid])
+    return result
+
+
+def _chat_direct_tail_ids(
+    tokenizer: Any, instructions: str, options: list[tuple[Any, str]]
+) -> list[int]:
+    """Render frame/2.4 chat_direct readout tail (no Options: A/B/C, no Answer:)."""
+    words = _chat_direct_option_words(options)
+    if len(words) >= 3:
+        word_spec = ", ".join(words[:-1]) + f", or {words[-1]}"
+    elif len(words) == 2:
+        word_spec = f"{words[0]} or {words[1]}"
+    else:
+        word_spec = words[0] if words else "YES, NO, or UNKNOWN"
+    q_line = (
+        instructions
+        if instructions.lstrip().startswith("Question:")
+        else f"Question: {instructions}"
+    )
+    body = (
+        q_line
+        if "Answer with exactly one word:" in q_line
+        else f"{q_line}\nAnswer with exactly one word: {word_spec}."
+    )
+    if not _has_chat_template(tokenizer):
+        return list(tokenizer.encode(f"\n{body}\n", add_special_tokens=False))
+    template_str = getattr(tokenizer, "chat_template", "") or ""
+    if "<|message_model|>" in template_str:
+        return list(
+            tokenizer.encode(
+                f"\n{body}<|end_message|><|message_model|><|content_text|>",
+                add_special_tokens=False,
+            )
+        )
+    rendered = _apply_chat_template(
+        tokenizer,
+        [{"role": "user", "content": f"Reference files:\n{_SENTINEL}\n\n{body}"}],
+        add_generation_prompt=True,
+    )
+    return list(
+        tokenizer.encode(rendered.split(_SENTINEL, 1)[1], add_special_tokens=False)
     )
 
 
@@ -772,12 +844,19 @@ def _build_tail_inputs(
     trailing_text: str,
     images: list[str] | None,
     max_image_side: int | None = None,
+    *,
+    frame: str = DEFAULT_SEGMENT_FRAME,
 ) -> tuple[list[int], mx.array | None]:
-    text_ids = (
-        list(tokenizer.encode(f"\n{trailing_text}\n", add_special_tokens=False))
-        if trailing_text
-        else []
-    )
+    if trailing_text:
+        if frame == FRAME_CHAT_DIRECT and trailing_text.startswith("<|"):
+            tail_text = (
+                trailing_text if trailing_text.endswith("\n") else f"{trailing_text}\n"
+            )
+        else:
+            tail_text = f"\n{trailing_text}\n"
+        text_ids = list(tokenizer.encode(tail_text, add_special_tokens=False))
+    else:
+        text_ids = []
     if not images:
         return text_ids, None
     pil_images = [_decode_data_uri_image(uri, max_side=max_image_side) for uri in images]
@@ -1020,7 +1099,8 @@ def _prefill_batched_option_logits(
     option_ids: mx.array,
     *,
     lm_head_rows: mx.array | None = None,
-) -> mx.array:
+    return_logsumexp: bool = False,
+) -> mx.array | tuple[mx.array, mx.array]:
     batch_size = len(tails)
     lengths = [len(t) for t in tails]
     total = max(lengths)
@@ -1058,7 +1138,13 @@ def _prefill_batched_option_logits(
             start = end
         stacked = mx.stack(final_rows, axis=0)
     if not use_hidden:
-        return stacked[:, option_ids].astype(mx.float32)
+        full_f32 = stacked.astype(mx.float32)
+        opt_logits = full_f32[:, option_ids]
+        if return_logsumexp:
+            log_z = mx.logsumexp(full_f32, axis=-1)
+            mx.eval(opt_logits, log_z)
+            return opt_logits, log_z
+        return opt_logits
     # Invariant: accumulate option logits and softcap in fp32 so bf16 ULP steps
     # (0.125 in [16, 32)) do not quantize decision probabilities into ties.
     rows = (
@@ -1080,6 +1166,29 @@ def _prefill_batched_option_logits(
     )
     if softcap > 0.0:
         logits = softcap * mx.tanh(logits / softcap)
+    vocab_bias = getattr(inner, "_vocab_bias", None)
+    if vocab_bias is not None:
+        logits = logits + vocab_bias[option_ids].astype(mx.float32)
+    if return_logsumexp:
+        logits_from_hidden = getattr(inner, "logits_from_hidden", None)
+        if callable(logits_from_hidden):
+            full_logits = logits_from_hidden(stacked).astype(mx.float32)
+        else:
+            head = inner.lm_head
+            full_logits = (
+                head.as_linear(stacked)
+                if isinstance(head, (nn.Embedding, nn.QuantizedEmbedding))
+                else head(stacked)
+            ).astype(mx.float32)
+            if output_multiplier != 1.0:
+                full_logits = full_logits * output_multiplier
+            if softcap > 0.0:
+                full_logits = softcap * mx.tanh(full_logits / softcap)
+            if vocab_bias is not None:
+                full_logits = full_logits + vocab_bias.astype(mx.float32)
+        log_z = mx.logsumexp(full_logits, axis=-1)
+        mx.eval(logits, log_z)
+        return logits, log_z
     mx.eval(logits)
     return logits
 
@@ -1762,72 +1871,75 @@ class KVSegmentStore:
             raise ValueError("segment content produced zero tokens")
 
         global_indices = _global_kv_indices(inner)
-        if not keep_tail and len(file_ids) <= _PREFILL_STEP:
-            work_cache = make_pack_cache(sink_cache, batch_size=1)
-            _prefill_hidden_only(
-                inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache, global_indices
-            )
-        else:
-            work_cache = clone_inkling_cache(sink_cache)
-            _prefill_hidden_only(inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache)
-        global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
-        to_eval: list[Any] = []
-        if active_codec in RHT_CODECS:
-            raw_kv: dict[int, tuple[mx.array, mx.array]] = {}
-            for kv_idx in global_indices:
-                c = work_cache[kv_idx]
-                raw_kv[kv_idx] = (
-                    mx.contiguous(c.keys[..., sink_len : c.offset, :]),
-                    mx.contiguous(c.values[..., sink_len : c.offset, :]),
+        try:
+            if not keep_tail and len(file_ids) <= _PREFILL_STEP:
+                work_cache = make_pack_cache(sink_cache, batch_size=1)
+                _prefill_hidden_only(
+                    inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache, global_indices
                 )
-            global_kv = pack_global_kv_rht(
-                raw_kv,
-                global_indices,
-                active_codec,
-                loop_chain_parents(inner, global_indices, codec=active_codec),
+            else:
+                work_cache = clone_inkling_cache(sink_cache)
+                _prefill_hidden_only(inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache)
+            global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
+            to_eval: list[Any] = []
+            if active_codec in RHT_CODECS:
+                raw_kv: dict[int, tuple[mx.array, mx.array]] = {}
+                for kv_idx in global_indices:
+                    c = work_cache[kv_idx]
+                    raw_kv[kv_idx] = (
+                        mx.contiguous(c.keys[..., sink_len : c.offset, :]),
+                        mx.contiguous(c.values[..., sink_len : c.offset, :]),
+                    )
+                global_kv = pack_global_kv_rht(
+                    raw_kv,
+                    global_indices,
+                    active_codec,
+                    loop_chain_parents(inner, global_indices, codec=active_codec),
+                )
+                for qk, qv in global_kv.values():
+                    to_eval.extend(qk)
+                    to_eval.extend(qv)
+            else:
+                for kv_idx in global_indices:
+                    c = work_cache[kv_idx]
+                    # Invariant: mx.contiguous detaches the post-sink slice before
+                    # quantization so the prefill buffer can be released.
+                    k = mx.contiguous(c.keys[..., sink_len : c.offset, :])
+                    v = mx.contiguous(c.values[..., sink_len : c.offset, :])
+                    qk, qv = _pack_kv(k, v, active_codec)
+                    global_kv[kv_idx] = (qk, qv)
+                    to_eval.extend(qk)
+                    to_eval.extend(qv)
+            mx.eval(to_eval)
+            kv_bytes = sum(
+                sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
+                for qk, qv in global_kv.values()
             )
-            for qk, qv in global_kv.values():
-                to_eval.extend(qk)
-                to_eval.extend(qv)
-        else:
-            for kv_idx in global_indices:
-                c = work_cache[kv_idx]
-                # Invariant: mx.contiguous detaches the post-sink slice before
-                # quantization so the prefill buffer can be released.
-                k = mx.contiguous(c.keys[..., sink_len : c.offset, :])
-                v = mx.contiguous(c.values[..., sink_len : c.offset, :])
-                qk, qv = _pack_kv(k, v, active_codec)
-                global_kv[kv_idx] = (qk, qv)
-                to_eval.extend(qk)
-                to_eval.extend(qv)
-        mx.eval(to_eval)
-        kv_bytes = sum(
-            sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
-            for qk, qv in global_kv.values()
-        )
 
-        tail, tail_bytes = (
-            _snapshot_tail(work_cache, set(global_indices))
-            if keep_tail
-            else (None, 0)
-        )
-        window = _sliding_window_size(inner)
-        seg = KVSegment(
-            segment_id=seg_id,
-            model_key=model_key,
-            frame=frame,
-            path=path,
-            tokens=len(file_ids),
-            global_kv=global_kv,
-            tail_ids=np.asarray(file_ids[-window:], dtype=np.int32),
-            kv_bytes=kv_bytes,
-            codec=active_codec,
-            tail=tail,
-            tail_bytes=tail_bytes,
-        )
-        self._save_to_disk(seg)
-        self._insert(seg)
-        return seg, True
+            tail, tail_bytes = (
+                _snapshot_tail(work_cache, set(global_indices))
+                if keep_tail
+                else (None, 0)
+            )
+            window = _sliding_window_size(inner)
+            seg = KVSegment(
+                segment_id=seg_id,
+                model_key=model_key,
+                frame=frame,
+                path=path,
+                tokens=len(file_ids),
+                global_kv=global_kv,
+                tail_ids=np.asarray(file_ids[-window:], dtype=np.int32),
+                kv_bytes=kv_bytes,
+                codec=active_codec,
+                tail=tail,
+                tail_bytes=tail_bytes,
+            )
+            self._save_to_disk(seg)
+            self._insert(seg)
+            return seg, True
+        finally:
+            mx.clear_cache()
 
     def build_segments(
         self,
@@ -1978,6 +2090,8 @@ class KVSegmentStore:
                     self._save_to_disk(seg)
                     self._insert(seg)
                     results[orig_idx] = (seg, True)
+                del work_cache, raw_kv, packed_batch, per_file_kvs
+                mx.clear_cache()
 
         for dup_idx, first_idx in dup_of:
             first_res = results[first_idx]
@@ -2219,27 +2333,72 @@ class KVSegmentStore:
         replay_tokens: int = 0,
     ) -> dict[str, Any]:
         """Score typed decision questions over stitched segments with optional images and suffix aLoRA."""
+        try:
+            return self._decide_segments_impl(
+                model,
+                tokenizer,
+                model_key,
+                segment_ids,
+                questions,
+                trailing_text=trailing_text,
+                images=images,
+                max_image_side=max_image_side,
+                adapters=adapters,
+                question_adapters=question_adapters,
+                frame=frame,
+                separators=separators,
+                replay_tokens=replay_tokens,
+            )
+        finally:
+            # Invariant: KVSegmentStore runs on get_mlx_executor() outside
+            # Scheduler, so release transient Metal pool buffers after each
+            # scoring call to prevent unbounded allocator growth under a high
+            # mx.set_cache_limit().
+            mx.clear_cache()
+
+    def _decide_segments_impl(
+        self,
+        model: Any,
+        tokenizer: Any,
+        model_key: str,
+        segment_ids: list[str],
+        questions: list[Any],
+        *,
+        trailing_text: str = "",
+        images: list[str] | None = None,
+        max_image_side: int | None = None,
+        adapters: dict[str | None, ResidentInklingAdapter | None] | None = None,
+        question_adapters: list[str | None] | None = None,
+        frame: str = DEFAULT_SEGMENT_FRAME,
+        separators: bool = False,
+        replay_tokens: int = 0,
+    ) -> dict[str, Any]:
         inner = _unwrap_inkling(model)
+        chat_direct = frame == FRAME_CHAT_DIRECT
         tail_ids, tail_embeds = _build_tail_inputs(
-            inner, tokenizer, trailing_text, images, max_image_side=max_image_side
+            inner,
+            tokenizer,
+            trailing_text,
+            images,
+            max_image_side=max_image_side,
+            frame=frame,
         )
         # Invariant: mounted segments, optional separators, and sliding-window
         # reprefill always run under unadapted base weights W_0 (delta_W = 0).
-        readonly_mount_ok = bool(
-            segment_ids
-            and not separators
-            and not tail_ids
-            and tail_embeds is None
-            and replay_tokens <= 0
-        )
-        if readonly_mount_ok:
-            mount_key = (model_key, tuple(segment_ids), frame, int(replay_tokens))
+        # Reuse unpacked mounted prefixes across repeated decide_segments calls
+        # even when tail_ids/tail_embeds is non-empty; callers clone before
+        # mutating so the cached mount remains immutable.
+        reuse_mount_ok = bool(segment_ids and not separators and replay_tokens <= 0)
+        from_mounted_cache = False
+        if reuse_mount_ok:
+            mount_key = (model_key, tuple(segment_ids), frame, 0)
             with self._lock:
                 cached_mount = self._mounted_prefixes.get(mount_key)
                 if cached_mount is not None:
                     self._mounted_prefixes.move_to_end(mount_key)
             if cached_mount is not None:
                 mounted_cache, prefix_tokens, reused_prefix = cached_mount
+                from_mounted_cache = True
             else:
                 mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
                     self.assemble_cache(
@@ -2263,6 +2422,7 @@ class KVSegmentStore:
                     )
                     while len(self._mounted_prefixes) > _MAX_MOUNTED_PREFIXES:
                         self._mounted_prefixes.popitem(last=False)
+                from_mounted_cache = True
         elif segment_ids:
             mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
                 self.assemble_cache(
@@ -2286,7 +2446,7 @@ class KVSegmentStore:
             prefix_tokens = sink_len
             reused_prefix = sink_len
 
-        letter_ids = letter_token_ids(tokenizer)
+        letter_ids = None if chat_direct else letter_token_ids(tokenizer)
         full_prefix = prefix_tokens + len(tail_ids)
         q_adapters = (
             list(question_adapters)
@@ -2318,6 +2478,21 @@ class KVSegmentStore:
             )
         )
 
+        def _build_subset_tail(
+            instructions: str, subset: list[tuple[Any, str]]
+        ) -> tuple[list[int], list[list[int]]]:
+            if chat_direct:
+                words = _chat_direct_option_words(subset)
+                return (
+                    _chat_direct_tail_ids(tokenizer, instructions, subset),
+                    _word_option_token_ids(tokenizer, words),
+                )
+            assert letter_ids is not None
+            return (
+                _question_tail_ids(tokenizer, render_question(instructions, subset)),
+                letter_ids[: len(subset)],
+            )
+
         if use_stacked:
             if tail_embeds is not None or tail_ids:
                 stem_cache = clone_inkling_cache(mounted_cache, batch_size=len(group_keys))
@@ -2333,31 +2508,31 @@ class KVSegmentStore:
             plan_items = []
             first_tails: list[list[int]] = []
             first_counts: list[int] = []
+            first_option_ids: list[list[list[int]]] = []
             first_slot_groups: list[int] = []
             first_slot_adapters: list[ResidentInklingAdapter | None] = []
             for q_idx, question in enumerate(questions):
                 instructions, options = question_options(question)
-                groups = option_groups(len(options))
+                groups = [range(len(options))] if chat_direct else option_groups(len(options))
                 g_idx = group_of_key[q_adapters[q_idx]]
                 a_obj = group_adapter_objs[g_idx]
                 for group in groups:
                     subset = [options[i] for i in group]
-                    first_tails.append(
-                        _question_tail_ids(
-                            tokenizer, render_question(instructions, subset)
-                        )
-                    )
+                    q_tail, q_opt_ids = _build_subset_tail(instructions, subset)
+                    first_tails.append(q_tail)
                     first_counts.append(len(subset))
+                    first_option_ids.append(q_opt_ids)
                     first_slot_groups.append(g_idx if (tail_embeds is not None or tail_ids) else 0)
                     first_slot_adapters.append(a_obj)
                 plan_items.append((q_idx, question, instructions, options, groups, g_idx, a_obj))
 
-            first_probs = self._score_tails(
+            first_readouts = self._score_tails(
                 inner,
                 stem_cache,
                 first_tails,
                 first_counts,
                 letter_ids,
+                tail_option_ids=first_option_ids,
                 slot_cache_rows=first_slot_groups,
                 slot_adapters=first_slot_adapters,
             )
@@ -2370,8 +2545,10 @@ class KVSegmentStore:
             offset = 0
             for q_idx, question, instructions, options, groups, g_idx, a_obj in plan_items:
                 num_groups = len(groups)
-                parts = first_probs[offset : offset + num_groups]
+                part_readouts = first_readouts[offset : offset + num_groups]
                 offset += num_groups
+                parts = [p for p, _ in part_readouts]
+                legal_mass = part_readouts[-1][1] if part_readouts else None
                 if any(p is None for p in parts):
                     probs = None
                 elif num_groups == 1:
@@ -2381,15 +2558,14 @@ class KVSegmentStore:
                         options[group[int(np.argmax(p))]]
                         for group, p in zip(groups, parts, strict=True)
                     ]
-                    final_tail = _question_tail_ids(
-                        tokenizer, render_question(instructions, winners)
-                    )
-                    (final_probs,) = self._score_tails(
+                    final_tail, final_opt_ids = _build_subset_tail(instructions, winners)
+                    ((final_probs, legal_mass),) = self._score_tails(
                         inner,
                         stem_cache,
                         [final_tail],
                         [len(winners)],
                         letter_ids,
+                        tail_option_ids=[final_opt_ids],
                         slot_cache_rows=[g_idx if (tail_embeds is not None or tail_ids) else 0],
                         slot_adapters=[a_obj],
                     )
@@ -2403,7 +2579,7 @@ class KVSegmentStore:
                 answers[q_idx] = (
                     {"type": "refusal", "name": question.name}
                     if probs is None
-                    else build_answer(question, probs)
+                    else build_answer(question, probs, legal_mass=legal_mass)
                 )
 
             total_cached_tokens = reused_prefix + (len(group_keys) - 1) * prefix_tokens
@@ -2418,10 +2594,13 @@ class KVSegmentStore:
         total_input_tokens = 0
         total_cached_tokens = reused_prefix
         multi_group = len(grouped) > 1
+        needs_clone = multi_group or (
+            from_mounted_cache and (tail_embeds is not None or bool(tail_ids))
+        )
 
         for group_idx, (adapter_key, q_indices) in enumerate(grouped.items()):
             group_cache = (
-                clone_inkling_cache(mounted_cache) if multi_group else mounted_cache
+                clone_inkling_cache(mounted_cache) if needs_clone else mounted_cache
             )
             adapter_obj = None if adapters is None else adapters.get(adapter_key)
             with active_inkling_adapter(inner, adapter_obj):
@@ -2433,22 +2612,30 @@ class KVSegmentStore:
                 plan_items = []
                 first_tails = []
                 first_counts = []
+                first_option_ids = []
                 for q_idx in q_indices:
                     question = questions[q_idx]
                     instructions, options = question_options(question)
-                    groups = option_groups(len(options))
+                    groups = (
+                        [range(len(options))]
+                        if chat_direct
+                        else option_groups(len(options))
+                    )
                     for group in groups:
                         subset = [options[i] for i in group]
-                        first_tails.append(
-                            _question_tail_ids(
-                                tokenizer, render_question(instructions, subset)
-                            )
-                        )
+                        q_tail, q_opt_ids = _build_subset_tail(instructions, subset)
+                        first_tails.append(q_tail)
                         first_counts.append(len(subset))
+                        first_option_ids.append(q_opt_ids)
                     plan_items.append((q_idx, question, instructions, options, groups))
 
-                first_probs = self._score_tails(
-                    inner, group_cache, first_tails, first_counts, letter_ids
+                first_readouts = self._score_tails(
+                    inner,
+                    group_cache,
+                    first_tails,
+                    first_counts,
+                    letter_ids,
+                    tail_option_ids=first_option_ids,
                 )
                 group_readouts = len(first_tails)
                 total_input_tokens += sum(full_prefix + len(t) for t in first_tails)
@@ -2456,8 +2643,10 @@ class KVSegmentStore:
                 offset = 0
                 for q_idx, question, instructions, options, groups in plan_items:
                     num_groups = len(groups)
-                    parts = first_probs[offset : offset + num_groups]
+                    part_readouts = first_readouts[offset : offset + num_groups]
                     offset += num_groups
+                    parts = [p for p, _ in part_readouts]
+                    legal_mass = part_readouts[-1][1] if part_readouts else None
                     if any(p is None for p in parts):
                         probs = None
                     elif num_groups == 1:
@@ -2467,11 +2656,16 @@ class KVSegmentStore:
                             options[group[int(np.argmax(p))]]
                             for group, p in zip(groups, parts, strict=True)
                         ]
-                        final_tail = _question_tail_ids(
-                            tokenizer, render_question(instructions, winners)
+                        final_tail, final_opt_ids = _build_subset_tail(
+                            instructions, winners
                         )
-                        (final_probs,) = self._score_tails(
-                            inner, group_cache, [final_tail], [len(winners)], letter_ids
+                        ((final_probs, legal_mass),) = self._score_tails(
+                            inner,
+                            group_cache,
+                            [final_tail],
+                            [len(winners)],
+                            letter_ids,
+                            tail_option_ids=[final_opt_ids],
                         )
                         total_input_tokens += full_prefix + len(final_tail)
                         group_readouts += 1
@@ -2483,7 +2677,7 @@ class KVSegmentStore:
                     answers[q_idx] = (
                         {"type": "refusal", "name": question.name}
                         if probs is None
-                        else build_answer(question, probs)
+                        else build_answer(question, probs, legal_mass=legal_mass)
                     )
             if group_idx > 0:
                 total_cached_tokens += prefix_tokens
@@ -2501,15 +2695,38 @@ class KVSegmentStore:
         base_cache: list,
         tails: list[list[int]],
         counts: list[int],
-        letter_ids: list[list[int]],
+        letter_ids: list[list[int]] | None,
         *,
+        tail_option_ids: list[list[list[int]]] | None = None,
         slot_cache_rows: list[int] | None = None,
         slot_adapters: list[ResidentInklingAdapter | None] | None = None,
-    ) -> list[list[float] | None]:
+    ) -> list[tuple[list[float] | None, float | None]]:
         order = sorted(range(len(tails)), key=lambda i: len(tails[i]))
-        max_count = max(counts)
-        flat_list = [t for ids in letter_ids[:max_count] for t in ids]
-        option_ids = mx.array(flat_list)
+        if tail_option_ids is None:
+            assert letter_ids is not None
+            per_tail_opts = [letter_ids[:c] for c in counts]
+        else:
+            per_tail_opts = tail_option_ids
+
+        # Build deduplicated union of option token IDs across all tails in the batch.
+        flat_list: list[int] = []
+        id_to_col: dict[int, int] = {}
+        tail_col_slices: list[list[list[int]]] = []
+        for opt_groups in per_tail_opts:
+            slices_for_tail: list[list[int]] = []
+            for ids in opt_groups:
+                cols: list[int] = []
+                for tid in ids:
+                    col = id_to_col.get(tid)
+                    if col is None:
+                        col = len(flat_list)
+                        id_to_col[tid] = col
+                        flat_list.append(tid)
+                    cols.append(col)
+                slices_for_tail.append(cols)
+            tail_col_slices.append(slices_for_tail)
+
+        option_ids = mx.array(flat_list, dtype=mx.int32)
         use_hidden = (
             hasattr(inner, "lm_head")
             and callable(getattr(inner, "model", None))
@@ -2520,11 +2737,6 @@ class KVSegmentStore:
             if use_hidden
             else None
         )
-        col_slices: list[tuple[list[int], int]] = []
-        pos = 0
-        for ids in letter_ids[:max_count]:
-            col_slices.append((list(range(pos, pos + len(ids))), len(ids)))
-            pos += len(ids)
 
         can_share = (
             use_hidden
@@ -2550,7 +2762,9 @@ class KVSegmentStore:
                 for start in range(0, len(order), max_batch)
             ]
 
-        results: list[list[float] | None] = [None] * len(tails)
+        results: list[tuple[list[float] | None, float | None]] = [
+            (None, None)
+        ] * len(tails)
         for indices in batches:
             batch_tails = [tails[i] for i in indices]
             if can_share and max(len(t) for t in batch_tails) <= _PREFILL_STEP:
@@ -2564,25 +2778,45 @@ class KVSegmentStore:
             if slot_adapters is not None:
                 stacked = _stack_adapters_for_slots([slot_adapters[i] for i in indices])
                 with active_inkling_adapter(inner, stacked):
-                    option_logits = _prefill_batched_option_logits(
-                        inner, batch_tails, work_cache, option_ids, lm_head_rows=lm_rows
+                    option_logits, log_z = _prefill_batched_option_logits(
+                        inner,
+                        batch_tails,
+                        work_cache,
+                        option_ids,
+                        lm_head_rows=lm_rows,
+                        return_logsumexp=True,
                     )
             else:
-                option_logits = _prefill_batched_option_logits(
-                    inner, batch_tails, work_cache, option_ids, lm_head_rows=lm_rows
+                option_logits, log_z = _prefill_batched_option_logits(
+                    inner,
+                    batch_tails,
+                    work_cache,
+                    option_ids,
+                    lm_head_rows=lm_rows,
+                    return_logsumexp=True,
                 )
             table = np.asarray(option_logits.tolist(), dtype=np.float64)
+            log_z_arr = np.asarray(log_z.tolist(), dtype=np.float64)
             for row, idx in enumerate(indices):
-                count = counts[idx]
+                slices = tail_col_slices[idx]
+                count = len(slices)
                 merged = np.full(count, -np.inf, dtype=np.float64)
                 for owner in range(count):
-                    for col in col_slices[owner][0]:
+                    for col in slices[owner]:
                         merged[owner] = np.logaddexp(merged[owner], table[row, col])
                 if not np.isfinite(merged).any():
-                    results[idx] = None
+                    results[idx] = (None, 0.0)
                     continue
-                weights = np.exp(merged - merged[np.isfinite(merged)].max())
-                results[idx] = (weights / weights.sum()).tolist()
+                top = merged[np.isfinite(merged)].max()
+                weights = np.exp(merged - top)
+                row_lse = float(log_z_arr[row])
+                opt_lse = float(top + np.log(weights.sum()))
+                legal_mass = (
+                    float(np.clip(np.exp(opt_lse - row_lse), 0.0, 1.0))
+                    if np.isfinite(row_lse)
+                    else 0.0
+                )
+                results[idx] = ((weights / weights.sum()).tolist(), legal_mass)
         return results
 
     def generate_segments(
@@ -2605,65 +2839,68 @@ class KVSegmentStore:
         chat_template_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Generate a chat completion over stitched NoPE KV segments."""
-        inner = _unwrap_inkling(model)
-        prefix_ids, tail_ids = _chat_prefix_and_tail_ids(
-            tokenizer,
-            messages,
-            tools=tools,
-            chat_template_kwargs=chat_template_kwargs,
-        )
-        cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
-            inner,
-            tokenizer,
-            model_key,
-            segment_ids,
-            frame=frame,
-            trailing_tokens=len(tail_ids),
-            separators=separators,
-            replay_tokens=replay_tokens,
-            custom_sink_ids=prefix_ids,
-        )
-        # Invariant: mounted segments and sliding-window reprefill run under W_0;
-        # optional suffix aLoRA activates only on the chat tail and decode tokens.
-        if reprefill_ids:
-            _prefill_tokens(inner, reprefill_ids, cache)
+        try:
+            inner = _unwrap_inkling(model)
+            prefix_ids, tail_ids = _chat_prefix_and_tail_ids(
+                tokenizer,
+                messages,
+                tools=tools,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
+                inner,
+                tokenizer,
+                model_key,
+                segment_ids,
+                frame=frame,
+                trailing_tokens=len(tail_ids),
+                separators=separators,
+                replay_tokens=replay_tokens,
+                custom_sink_ids=prefix_ids,
+            )
+            # Invariant: mounted segments and sliding-window reprefill run under W_0;
+            # optional suffix aLoRA activates only on the chat tail and decode tokens.
+            if reprefill_ids:
+                _prefill_tokens(inner, reprefill_ids, cache)
 
-        stops = _stop_token_ids(tokenizer)
-        stop_strings = [s for s in (stop or []) if s]
-        generated: list[int] = []
-        finish_reason = "length"
-        with active_inkling_adapter(inner, adapter):
-            logits = _prefill_tokens(inner, tail_ids, cache)
-            for _ in range(max(1, int(max_tokens))):
-                token_id = _sample_next_token(logits, temperature, top_p)
-                if token_id in stops:
-                    finish_reason = "stop"
-                    break
-                generated.append(token_id)
-                if stop_strings and any(
-                    s in tokenizer.decode(generated, skip_special_tokens=True)
-                    for s in stop_strings
-                ):
-                    finish_reason = "stop"
-                    break
-                logits = _extract_logits(
-                    inner(mx.array([[token_id]], dtype=mx.int32), cache=cache)
-                )[:, -1, :]
-                mx.eval(logits, [c.state for c in cache])
+            stops = _stop_token_ids(tokenizer)
+            stop_strings = [s for s in (stop or []) if s]
+            generated: list[int] = []
+            finish_reason = "length"
+            with active_inkling_adapter(inner, adapter):
+                logits = _prefill_tokens(inner, tail_ids, cache)
+                for _ in range(max(1, int(max_tokens))):
+                    token_id = _sample_next_token(logits, temperature, top_p)
+                    if token_id in stops:
+                        finish_reason = "stop"
+                        break
+                    generated.append(token_id)
+                    if stop_strings and any(
+                        s in tokenizer.decode(generated, skip_special_tokens=True)
+                        for s in stop_strings
+                    ):
+                        finish_reason = "stop"
+                        break
+                    logits = _extract_logits(
+                        inner(mx.array([[token_id]], dtype=mx.int32), cache=cache)
+                    )[:, -1, :]
+                    mx.eval(logits, [c.state for c in cache])
 
-        text = tokenizer.decode(generated, skip_special_tokens=True) if generated else ""
-        for s in stop_strings:
-            idx = text.find(s)
-            if idx >= 0:
-                text = text[:idx]
-                finish_reason = "stop"
-        return {
-            "text": text,
-            "prompt_tokens": prefix_tokens + len(tail_ids),
-            "completion_tokens": len(generated),
-            "cached_tokens": reused_prefix,
-            "finish_reason": finish_reason,
-        }
+            text = tokenizer.decode(generated, skip_special_tokens=True) if generated else ""
+            for s in stop_strings:
+                idx = text.find(s)
+                if idx >= 0:
+                    text = text[:idx]
+                    finish_reason = "stop"
+            return {
+                "text": text,
+                "prompt_tokens": prefix_tokens + len(tail_ids),
+                "completion_tokens": len(generated),
+                "cached_tokens": reused_prefix,
+                "finish_reason": finish_reason,
+            }
+        finally:
+            mx.clear_cache()
 
     def stats(self) -> dict[str, int | None]:
         with self._lock:

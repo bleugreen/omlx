@@ -9,6 +9,7 @@ from .inkling_segments import (
     CODEC_RHT_LM_K3V2,
     DEFAULT_SEGMENT_CODEC,
     DEFAULT_SEGMENT_FRAME,
+    FRAME_CHAT_DIRECT,
     InklingAdapterRegistry,
     InklingSegment,
     InklingSegmentStore,
