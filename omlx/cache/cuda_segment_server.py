@@ -1,0 +1,920 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Standalone CUDA NoPE KV cartridge packer & store HTTP server.
+
+Runs directly inside ``jundot/omlx-cuda-helper:latest`` (MLX-CUDA on NVIDIA
+DGX Spark / GB10 or any CUDA GPU) with zero extra dependencies beyond Python
+stdlib, ``mlx``, ``numpy``, ``tokenizers``, and ``omlx_cuda_helper``.
+
+Exposes the exact wire protocol consumed by ``KVSegmentStore(upstream_url=...)``
+on Apple Silicon oMLX servers:
+
+- ``GET  /health``
+- ``GET  /v1/segments/stats``
+- ``POST /v1/segments``
+- ``POST /v1/segments/batch``
+- ``POST /v1/segments/check``
+- ``GET  /v1/segments/{segment_id}/meta``
+- ``GET  /v1/segments/{segment_id}/weights``
+
+Example (inside ``jundot/omlx-cuda-helper:latest``):
+
+    docker run -d --name kv-packer --gpus all --restart unless-stopped \\
+      -p 8010:8010 \\
+      -v /home/dev/models:/models:ro \\
+      -v /home/dev/kv_segments:/store \\
+      -v /home/dev/cuda_segment_server.py:/app/cuda_segment_server.py:ro \\
+      --entrypoint python3 \\
+      jundot/omlx-cuda-helper:latest /app/cuda_segment_server.py \\
+      --model-dir /models/Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit \\
+      --store-dir /store --port 8010
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from collections import OrderedDict
+from datetime import datetime
+import hashlib
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+import mlx.core as mx
+import numpy as np
+import tokenizers
+
+logger = logging.getLogger("omlx.cuda_segment_server")
+
+DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
+CODEC_AFFINE4_G64 = "affine4_g64"
+CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
+CODEC_RHT_LM_K3V2 = "rht_lm_k3v2"
+
+_SUPPORTED_CODECS = frozenset(
+    {CODEC_AFFINE4_G64, CODEC_KIVI2_G64_SINK16, CODEC_RHT_LM_K3V2}
+)
+_CODEC_VERSIONS = {
+    CODEC_AFFINE4_G64: 1,
+    CODEC_KIVI2_G64_SINK16: 2,
+    CODEC_RHT_LM_K3V2: 3,
+}
+_QUANT_BITS = 4
+_QUANT_GROUP_SIZE = 64
+_KIVI2_BITS = 2
+_KIVI2_GROUP_SIZE = 64
+_KIVI2_SINK_TOKENS = 16
+_SAFE_SEGMENT_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+_LM_2_VALS = (-1.510418, -0.452780, 0.452780, 1.510418)
+_LM_3_VALS = (
+    -2.151946,
+    -1.343909,
+    -0.756005,
+    -0.245094,
+    0.245094,
+    0.756005,
+    1.343909,
+    2.151946,
+)
+_LM_MAP = {
+    2: mx.array(_LM_2_VALS, dtype=mx.float32),
+    3: mx.array(_LM_3_VALS, dtype=mx.float32),
+}
+_SIGN_CACHE: dict[int, mx.array] = {}
+
+
+def _sign_f32(dim: int) -> mx.array:
+    arr = _SIGN_CACHE.get(dim)
+    if arr is None:
+        rng = np.random.default_rng(12345)
+        arr = mx.array(rng.choice([-1.0, 1.0], size=(dim,)).astype(np.float32))
+        mx.eval(arr)
+        _SIGN_CACHE[dim] = arr
+    return arr
+
+
+def _pack_indices_bytes(idx: mx.array, bits: int) -> mx.array:
+    b, h, t, d = idx.shape
+    if bits == 2:
+        r = idx.reshape(b, h, t, d // 4, 4).astype(mx.uint8)
+        return r[..., 0] | (r[..., 1] << 2) | (r[..., 2] << 4) | (r[..., 3] << 6)
+    if bits == 3:
+        r = idx.reshape(b, h, t, d // 8, 8).astype(mx.uint32)
+        w = r[..., 0]
+        for j in range(1, 8):
+            w = w | (r[..., j] << (3 * j))
+        return mx.stack(
+            [
+                (w & 0xFF).astype(mx.uint8),
+                ((w >> 8) & 0xFF).astype(mx.uint8),
+                ((w >> 16) & 0xFF).astype(mx.uint8),
+            ],
+            axis=-1,
+        ).reshape(b, h, t, (d // 8) * 3)
+    raise ValueError(f"Unsupported RHT bit width: {bits}")
+
+
+def _pack_rht_tensor(x: mx.array, bits: int, *, unit_rms: bool) -> tuple[mx.array, ...]:
+    dim = int(x.shape[-1])
+    xf = x.astype(mx.float32)
+    if unit_rms:
+        norm = None
+        u = xf
+    else:
+        norm = mx.sqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-8).astype(
+            mx.float16
+        )
+        u = xf / norm.astype(mx.float32)
+    rot = mx.hadamard_transform(u * _sign_f32(dim))
+    lut = _LM_MAP[bits]
+    th = 0.5 * (lut[:-1] + lut[1:])
+    idx = mx.sum(rot[..., None] > th, axis=-1).astype(mx.uint8)
+    packed = _pack_indices_bytes(idx, bits)
+    return (packed,) if norm is None else (packed, norm)
+
+
+def _pack_kv(
+    k: mx.array, v: mx.array, codec: str
+) -> tuple[tuple[mx.array, ...], tuple[mx.array, ...]]:
+    if codec == CODEC_RHT_LM_K3V2:
+        return (
+            _pack_rht_tensor(k, 3, unit_rms=False),
+            _pack_rht_tensor(v, 2, unit_rms=True),
+        )
+    if codec == CODEC_AFFINE4_G64:
+        return (
+            mx.quantize(k, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS),
+            mx.quantize(v, group_size=_QUANT_GROUP_SIZE, bits=_QUANT_BITS),
+        )
+    if codec == CODEC_KIVI2_G64_SINK16:
+        tokens = int(k.shape[2])
+        sink = min(_KIVI2_SINK_TOKENS, tokens)
+        k_head = mx.contiguous(k[:, :, :sink, :])
+        v_head = mx.contiguous(v[:, :, :sink, :])
+        if tokens <= sink:
+            return (k_head,), (v_head,)
+        kt = k[:, :, sink:, :].transpose(0, 1, 3, 2)
+        pad = (-int(kt.shape[-1])) % _KIVI2_GROUP_SIZE
+        if pad:
+            kt = mx.pad(kt, [(0, 0), (0, 0), (0, 0), (0, pad)])
+        kq, ks, kb = mx.quantize(kt, group_size=_KIVI2_GROUP_SIZE, bits=_KIVI2_BITS)
+        vq, vs, vb = mx.quantize(
+            v[:, :, sink:, :], group_size=_KIVI2_GROUP_SIZE, bits=_KIVI2_BITS
+        )
+        return (k_head, kq, ks, kb), (v_head, vq, vs, vb)
+    raise ValueError(f"Unsupported codec: {codec!r}")
+
+
+def segment_digest(
+    model_key: str,
+    frame: str,
+    path: str,
+    content: str,
+    codec: str,
+) -> str:
+    digest = hashlib.sha256()
+    codec_parts = (
+        (str(_QUANT_BITS), str(_QUANT_GROUP_SIZE))
+        if codec == CODEC_AFFINE4_G64
+        else (codec,)
+    )
+    for part in (model_key, frame, *codec_parts, path, content):
+        encoded = part.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "little"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def frame_text(path: str, content: str) -> str:
+    return f"\n// === FILE: {path} ===\n{content}\n" if path else f"\n{content}\n"
+
+
+def _glimmer_sink_prefix(today: str) -> str:
+    return (
+        "<|begin_of_text|><|start|>system<|message|>"
+        "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+        "Knowledge cutoff: 2026-02-28.\n\n"
+        f"Current date: {today}.\n\n"
+        "Reasoning strength: 8.\n\n"
+        "Use the appropriate recipient for each message:\n\n"
+        '- "self": private reasoning and tool planning.\n'
+        '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n'
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        '# Valid recipients: "self", "commentary", "user".'
+        "<|eot|><|start|>user<|message|>Reference files:\n"
+    )
+
+
+def _inkling_sink_prefix() -> str:
+    return (
+        "<|message_system|><|content_text|>Thinking effort level: 0"
+        "<|end_message|><|message_user|><|content_text|>Reference files:\n"
+    )
+
+
+class CudaSegmentPacker:
+    """Loads a NoPE-capable model on MLX-CUDA and packs content-addressed KV segments."""
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        *,
+        model_key: str | None = None,
+        aliases: list[str] | None = None,
+        store_dir: str | Path,
+        max_disk_bytes: int | None = 256 * 1024**3,
+        default_codec: str = CODEC_RHT_LM_K3V2,
+        chunk_size: int = 2048,
+        push_url: str | None = None,
+    ):
+        if default_codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported default codec: {default_codec!r}")
+        self.model_dir = Path(model_dir)
+        self.model_key = model_key or self.model_dir.name
+        self.aliases = set(aliases or []) | {self.model_key}
+        self.store_dir = Path(store_dir)
+        self.store_dir.mkdir(parents=True, exist_ok=True)
+        self.max_disk_bytes = max_disk_bytes
+        self.default_codec = default_codec
+        self.chunk_size = max(128, int(chunk_size))
+        self.push_url = push_url.rstrip("/") if push_url else None
+
+        self._gpu_lock = threading.Lock()
+        self._disk_lock = threading.Lock()
+        self._disk_entries: OrderedDict[str, int] = OrderedDict()
+        self.disk_bytes = 0
+        self.disk_evictions = 0
+        self.hits = 0
+        self.misses = 0
+        self.packed_count = 0
+        self.pushed_count = 0
+        self.total_packed_tokens = 0
+        self.total_pack_seconds = 0.0
+
+        self._scan_disk_entries()
+
+        cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+        text_cfg = cfg.get("text_config", cfg)
+        model_type = str(cfg.get("model_type") or text_cfg.get("model_type") or "")
+        self.tokenizer = tokenizers.Tokenizer.from_file(
+            str(self.model_dir / "tokenizer.json")
+        )
+
+        t0 = time.perf_counter()
+        if "muse_glimmer" in model_type:
+            from omlx_cuda_helper.families.muse_glimmer.stage import load_stage
+
+            self.family = "muse_glimmer"
+            self.num_layers = int(text_cfg["num_hidden_layers"])
+            self.stage = load_stage(self.model_dir, 0, self.num_layers)
+            self.stage.enable_kernels()
+            self.global_indices = [
+                i
+                for i, layer in enumerate(self.stage.layers)
+                if layer.attention.window is None
+            ]
+            self.window_size = int(text_cfg.get("sliding_window", 2048))
+        elif "inkling" in model_type:
+            from omlx_cuda_helper.families.inkling2.stage import load_stage
+
+            self.family = "inkling2"
+            self.num_layers = int(text_cfg.get("num_hidden_layers", 48))
+            self.stage = load_stage(self.model_dir, 0, self.num_layers)
+            self.stage.enable_kernels()
+            self.global_indices = [
+                i for i, is_sliding in enumerate(self.stage.cfg.sliding) if not is_sliding
+            ]
+            self.window_size = int(self.stage.cfg.window)
+        else:
+            raise ValueError(
+                f"Unsupported model_type {model_type!r} for CUDA KV cartridging"
+            )
+
+        self.device = self.stage.device
+        self._sink_tag: str | None = None
+        self._sink_len: int = 0
+        self._sink_job: list | None = None
+        self._sink_entered: dict[int, mx.array] = {}
+        self._ensure_sink_locked()
+        logger.info(
+            "Loaded %s (%s, %d layers, %d global NoPE layers) on %s in %.2fs (active=%.2f GB)",
+            self.model_key,
+            self.family,
+            self.num_layers,
+            len(self.global_indices),
+            self.device,
+            time.perf_counter() - t0,
+            mx.get_active_memory() / 1e9,
+        )
+
+    def _disk_paths(self, segment_id: str) -> tuple[Path, Path]:
+        return (
+            self.store_dir / f"{segment_id}.safetensors",
+            self.store_dir / f"{segment_id}.json",
+        )
+
+    def _scan_disk_entries(self) -> None:
+        found: list[tuple[float, str, int]] = []
+        for meta_path in self.store_dir.glob("*.json"):
+            if meta_path.name.startswith("."):
+                continue
+            seg_id = meta_path.stem
+            if not _SAFE_SEGMENT_ID.match(seg_id):
+                continue
+            weights_path = self.store_dir / f"{seg_id}.safetensors"
+            if not weights_path.is_file():
+                continue
+            try:
+                w_st = weights_path.stat()
+                m_st = meta_path.stat()
+            except OSError:
+                continue
+            found.append(
+                (max(w_st.st_mtime, m_st.st_mtime), seg_id, w_st.st_size + m_st.st_size)
+            )
+        found.sort(key=lambda item: item[0])
+        to_unlink: list[tuple[Path, Path]] = []
+        with self._disk_lock:
+            self._disk_entries.clear()
+            self.disk_bytes = 0
+            for _, seg_id, size in found:
+                self._disk_entries[seg_id] = size
+                self.disk_bytes += size
+            to_unlink = self._evict_disk_locked(0)
+        for w_path, m_path in to_unlink:
+            w_path.unlink(missing_ok=True)
+            m_path.unlink(missing_ok=True)
+
+    def _evict_disk_locked(
+        self, incoming_bytes: int, protected: str | None = None
+    ) -> list[tuple[Path, Path]]:
+        if self.max_disk_bytes is None:
+            return []
+        to_unlink: list[tuple[Path, Path]] = []
+        while (
+            self._disk_entries
+            and self.disk_bytes + incoming_bytes > self.max_disk_bytes
+        ):
+            victim = None
+            for cand in self._disk_entries:
+                if cand != protected:
+                    victim = cand
+                    break
+            if victim is None:
+                break
+            self.disk_bytes -= self._disk_entries.pop(victim)
+            self.disk_evictions += 1
+            to_unlink.append(self._disk_paths(victim))
+        return to_unlink
+
+    def _touch_disk(self, segment_id: str) -> None:
+        with self._disk_lock:
+            if segment_id in self._disk_entries:
+                self._disk_entries.move_to_end(segment_id)
+
+    def _prefill_glimmer(self, job: list, token_ids: list[int]) -> None:
+        for start in range(0, len(token_ids), self.chunk_size):
+            chunk_ids = mx.array(
+                token_ids[start : start + self.chunk_size], dtype=mx.int32
+            )
+            h = self.stage.embed(chunk_ids)
+            for j, cache in enumerate(job):
+                h = self.stage.layers[j](h, cache, self.stage.frequencies)
+            mx.eval(h, [a for c in job for a in c.arrays()])
+
+    def _prefill_inkling(
+        self, job: list, token_ids: list[int], entered: dict[int, mx.array]
+    ) -> dict[int, mx.array]:
+        cur_entered = dict(entered)
+        for start in range(0, len(token_ids), self.chunk_size):
+            chunk_ids = mx.array(
+                token_ids[start : start + self.chunk_size], dtype=mx.int32
+            )
+            h = self.stage._embed(chunk_ids)[None]
+            h, _, _ = self.stage._forward(job, h, cur_entered, None)
+            mx.eval(h, [a for c in job for a in c.arrays()])
+        return cur_entered
+
+    def _ensure_sink_locked(self) -> tuple[int, list, dict[int, mx.array]]:
+        tag = datetime.now().strftime("%Y-%m-%d") if self.family == "muse_glimmer" else "static"
+        if self._sink_job is not None and self._sink_tag == tag:
+            return self._sink_len, self._sink_job, self._sink_entered
+        prefix = (
+            _glimmer_sink_prefix(tag)
+            if self.family == "muse_glimmer"
+            else _inkling_sink_prefix()
+        )
+        sink_ids = list(self.tokenizer.encode(prefix, add_special_tokens=False).ids)
+        job = self.stage.new_job(self.num_layers)
+        entered: dict[int, mx.array] = {}
+        if self.family == "muse_glimmer":
+            self._prefill_glimmer(job, sink_ids)
+        else:
+            entered = self._prefill_inkling(job, sink_ids, {})
+        mx.synchronize()
+        self._sink_tag = tag
+        self._sink_len = len(sink_ids)
+        self._sink_job = job
+        self._sink_entered = entered
+        return self._sink_len, job, entered
+
+    def _clone_job(self, job: list) -> list:
+        out = []
+        if self.family == "muse_glimmer":
+            for c in job:
+                nc = type(c)(c.window)
+                if c.keys is not None:
+                    nc.keys = mx.contiguous(c.keys)
+                    nc.values = mx.contiguous(c.values)
+                    nc.offset = c.offset
+                out.append(nc)
+        else:
+            for c in job:
+                nc = type(c)()
+                if c.keys is not None:
+                    nc.keys = mx.contiguous(c.keys)
+                    nc.values = mx.contiguous(c.values)
+                nc.conv = [
+                    None if a is None else mx.contiguous(a) for a in c.conv
+                ]
+                out.append(nc)
+        return out
+
+    def canonical_model_key(self, requested: str | None) -> str:
+        if not requested or requested in self.aliases:
+            return self.model_key
+        return requested
+
+    def has_segment(
+        self, segment_id: str, model_key: str, frame: str = DEFAULT_SEGMENT_FRAME
+    ) -> bool:
+        if not _SAFE_SEGMENT_ID.match(segment_id):
+            return False
+        weights_path, meta_path = self._disk_paths(segment_id)
+        if not (weights_path.is_file() and meta_path.is_file()):
+            return False
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            meta.get("codec") in _SUPPORTED_CODECS
+            and meta.get("model_key") == self.canonical_model_key(model_key)
+            and meta.get("frame") == frame
+        )
+
+    def get_meta(self, segment_id: str) -> dict[str, Any] | None:
+        if not _SAFE_SEGMENT_ID.match(segment_id):
+            return None
+        weights_path, meta_path = self._disk_paths(segment_id)
+        if not (weights_path.is_file() and meta_path.is_file()):
+            with self._disk_lock:
+                self.misses += 1
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        self._touch_disk(segment_id)
+        with self._disk_lock:
+            self.hits += 1
+        return meta
+
+    def get_weights(self, segment_id: str) -> bytes | None:
+        if not _SAFE_SEGMENT_ID.match(segment_id):
+            return None
+        weights_path, meta_path = self._disk_paths(segment_id)
+        if not (weights_path.is_file() and meta_path.is_file()):
+            return None
+        try:
+            data = weights_path.read_bytes()
+        except OSError:
+            return None
+        self._touch_disk(segment_id)
+        return data
+
+    def _push_to_downstream(
+        self, target_url: str, meta: dict[str, Any], weights_path: Path
+    ) -> bool:
+        try:
+            weights = weights_path.read_bytes()
+            meta_b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+            req = urllib.request.Request(
+                f"{target_url.rstrip('/')}/v1/segments/import",
+                data=weights,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Segment-Meta-B64": meta_b64,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                if resp.status == 200:
+                    with self._disk_lock:
+                        self.pushed_count += 1
+                    return True
+        except (urllib.error.URLError, OSError) as exc:
+            logger.warning("Push to %s failed for %s: %s", target_url, meta["segment_id"], exc)
+        return False
+
+    def pack_segment(
+        self,
+        path: str,
+        content: str,
+        *,
+        model_key: str | None = None,
+        frame: str = DEFAULT_SEGMENT_FRAME,
+        codec: str | None = None,
+        push_url: str | None = None,
+    ) -> dict[str, Any]:
+        active_codec = self.default_codec if not codec else str(codec)
+        if active_codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported codec: {active_codec!r}")
+        mkey = self.canonical_model_key(model_key)
+        seg_id = segment_digest(mkey, frame, path, content, active_codec)
+
+        weights_path, meta_path = self._disk_paths(seg_id)
+        if weights_path.is_file() and meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                self._touch_disk(seg_id)
+                with self._disk_lock:
+                    self.hits += 1
+                return {
+                    "segment": seg_id,
+                    "tokens": int(meta["tokens"]),
+                    "bytes": int(meta.get("kv_bytes") or weights_path.stat().st_size),
+                    "built": False,
+                    "codec": meta["codec"],
+                    "frame": meta["frame"],
+                }
+            except (OSError, ValueError, KeyError):
+                pass
+
+        fids = list(
+            self.tokenizer.encode(frame_text(path, content), add_special_tokens=False).ids
+        )
+        if not fids:
+            raise ValueError("segment content produced zero tokens")
+
+        with self._gpu_lock:
+            # Double-check after acquiring lock in case another request just packed it.
+            if weights_path.is_file() and meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                return {
+                    "segment": seg_id,
+                    "tokens": int(meta["tokens"]),
+                    "bytes": int(meta.get("kv_bytes") or weights_path.stat().st_size),
+                    "built": False,
+                    "codec": meta["codec"],
+                    "frame": meta["frame"],
+                }
+
+            t0 = time.perf_counter()
+            sink_len, sink_job, sink_entered = self._ensure_sink_locked()
+            job = self._clone_job(sink_job)
+            if self.family == "muse_glimmer":
+                self._prefill_glimmer(job, fids)
+            else:
+                self._prefill_inkling(job, fids, sink_entered)
+
+            tail_window = min(len(fids), self.window_size)
+            arrays: dict[str, mx.array] = {
+                "tail_ids": mx.array(np.asarray(fids[-tail_window:], dtype=np.int32))
+            }
+            k_parts: dict[str, int] = {}
+            v_parts: dict[str, int] = {}
+            kv_bytes = 0
+            for idx in self.global_indices:
+                c = job[idx]
+                k = mx.contiguous(c.keys[:, :, sink_len : sink_len + len(fids), :])
+                v = mx.contiguous(c.values[:, :, sink_len : sink_len + len(fids), :])
+                qk, qv = _pack_kv(k, v, active_codec)
+                for p, arr in enumerate(qk):
+                    arrays[f"k.{idx}.{p}"] = arr
+                    kv_bytes += arr.nbytes
+                for p, arr in enumerate(qv):
+                    arrays[f"v.{idx}.{p}"] = arr
+                    kv_bytes += arr.nbytes
+                k_parts[str(idx)] = len(qk)
+                v_parts[str(idx)] = len(qv)
+            mx.eval(list(arrays.values()))
+            mx.synchronize()
+            dt = time.perf_counter() - t0
+
+            meta = {
+                "segment_id": seg_id,
+                "model_key": mkey,
+                "frame": frame,
+                "path": path,
+                "tokens": len(fids),
+                "kv_bytes": kv_bytes,
+                "codec": active_codec,
+                "codec_version": _CODEC_VERSIONS[active_codec],
+                "kv_indices": list(self.global_indices),
+                "quant_parts": next(iter(k_parts.values())),
+                "k_parts": k_parts,
+                "v_parts": v_parts,
+            }
+
+            tmp_weights = weights_path.with_name(f".{seg_id}.tmp.safetensors")
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            mx.save_safetensors(str(tmp_weights), arrays)
+            tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+            entry_bytes = tmp_weights.stat().st_size + tmp_meta.stat().st_size
+
+            with self._disk_lock:
+                old = self._disk_entries.pop(seg_id, 0)
+                if old:
+                    self.disk_bytes -= old
+                to_unlink = self._evict_disk_locked(entry_bytes, protected=seg_id)
+            for w_path, m_path in to_unlink:
+                w_path.unlink(missing_ok=True)
+                m_path.unlink(missing_ok=True)
+
+            os.replace(tmp_weights, weights_path)
+            os.replace(tmp_meta, meta_path)
+            with self._disk_lock:
+                prev = self._disk_entries.pop(seg_id, 0)
+                if prev:
+                    self.disk_bytes -= prev
+                self._disk_entries[seg_id] = entry_bytes
+                self.disk_bytes += entry_bytes
+                self.packed_count += 1
+                self.total_packed_tokens += len(fids)
+                self.total_pack_seconds += dt
+            del job, arrays
+            mx.clear_cache()
+
+        target = push_url or self.push_url
+        pushed = self._push_to_downstream(target, meta, weights_path) if target else False
+        return {
+            "segment": seg_id,
+            "tokens": len(fids),
+            "bytes": kv_bytes,
+            "built": True,
+            "codec": active_codec,
+            "frame": frame,
+            "pack_ms": round(dt * 1000.0, 2),
+            "tok_per_s": round(len(fids) / max(dt, 1e-6), 1),
+            "pushed": pushed,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        with self._disk_lock:
+            avg_tps = (
+                round(self.total_packed_tokens / self.total_pack_seconds, 1)
+                if self.total_pack_seconds > 0
+                else 0.0
+            )
+            return {
+                "model_key": self.model_key,
+                "family": self.family,
+                "device": self.device,
+                "global_layers": len(self.global_indices),
+                "default_codec": self.default_codec,
+                "disk_segments": len(self._disk_entries),
+                "disk_bytes": self.disk_bytes,
+                "max_disk_bytes": self.max_disk_bytes,
+                "disk_evictions": self.disk_evictions,
+                "hits": self.hits,
+                "misses": self.misses,
+                "packed_count": self.packed_count,
+                "pushed_count": self.pushed_count,
+                "total_packed_tokens": self.total_packed_tokens,
+                "avg_pack_tps": avg_tps,
+                "push_url": self.push_url,
+            }
+
+
+def make_handler(packer: CudaSegmentPacker):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            logger.info("%s - " + fmt, self.address_string(), *args)
+
+        def _send_json(self, status: int, payload: Any) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("Request body must be a JSON object")
+            return obj
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"status": "healthy", **packer.stats()},
+                )
+                return
+            if path == "/v1/segments/stats":
+                self._send_json(HTTPStatus.OK, packer.stats())
+                return
+            if path.startswith("/v1/segments/") and path.endswith("/meta"):
+                seg_id = path[len("/v1/segments/") : -len("/meta")]
+                meta = packer.get_meta(seg_id)
+                if meta is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND, {"error": f"Segment not found: {seg_id}"}
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, meta)
+                return
+            if path.startswith("/v1/segments/") and path.endswith("/weights"):
+                seg_id = path[len("/v1/segments/") : -len("/weights")]
+                weights = packer.get_weights(seg_id)
+                if weights is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND, {"error": f"Segment not found: {seg_id}"}
+                    )
+                    return
+                self._send_bytes(HTTPStatus.OK, weights, "application/octet-stream")
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            try:
+                body = self._read_json()
+            except (ValueError, UnicodeDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/v1/segments":
+                try:
+                    result = packer.pack_segment(
+                        str(body.get("path") or ""),
+                        str(body.get("content") or ""),
+                        model_key=body.get("model"),
+                        frame=str(body.get("frame") or DEFAULT_SEGMENT_FRAME),
+                        codec=body.get("codec"),
+                        push_url=body.get("push_url"),
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Pack failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/v1/segments/batch":
+                items = body.get("items")
+                if not isinstance(items, list) or not items:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"error": "items must be a non-empty list"}
+                    )
+                    return
+                frame = str(body.get("frame") or DEFAULT_SEGMENT_FRAME)
+                codec = body.get("codec")
+                model_key = body.get("model")
+                push_url = body.get("push_url")
+                results = []
+                try:
+                    for item in items:
+                        results.append(
+                            packer.pack_segment(
+                                str(item.get("path") or ""),
+                                str(item.get("content") or ""),
+                                model_key=model_key,
+                                frame=frame,
+                                codec=codec,
+                                push_url=push_url,
+                            )
+                        )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Batch pack failed")
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"results": results, "count": len(results)})
+                return
+
+            if path == "/v1/segments/check":
+                model_key = str(body.get("model") or packer.model_key)
+                frame = str(body.get("frame") or DEFAULT_SEGMENT_FRAME)
+                seg_ids = [str(s) for s in (body.get("segments") or [])]
+                missing = [
+                    sid for sid in seg_ids if not packer.has_segment(sid, model_key, frame)
+                ]
+                missing_set = set(missing)
+                present = [sid for sid in seg_ids if sid not in missing_set]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "present": present,
+                        "missing": missing,
+                        "hits": len(present),
+                        "total": len(seg_ids),
+                    },
+                )
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="CUDA NoPE KV cartridge packer & store HTTP server"
+    )
+    parser.add_argument("--model-dir", required=True, help="Path to MLX model directory")
+    parser.add_argument(
+        "--model-key",
+        default=None,
+        help="Canonical model_key for segment hashing (defaults to model dir basename)",
+    )
+    parser.add_argument(
+        "--model-alias",
+        default="",
+        help="Comma-separated aliases mapped to --model-key",
+    )
+    parser.add_argument(
+        "--store-dir",
+        required=True,
+        help="Persistent NVMe directory for packed KV segments",
+    )
+    parser.add_argument(
+        "--max-disk-gb",
+        type=float,
+        default=256.0,
+        help="Maximum NVMe LRU cache size in GiB (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--default-codec",
+        default=CODEC_RHT_LM_K3V2,
+        choices=sorted(_SUPPORTED_CODECS),
+    )
+    parser.add_argument("--chunk-size", type=int, default=2048)
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8010)
+    parser.add_argument(
+        "--push-url",
+        default=None,
+        help="Optional downstream oMLX base URL to push newly packed segments to",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    aliases = [a.strip() for a in args.model_alias.split(",") if a.strip()]
+    max_disk_bytes = (
+        None if args.max_disk_gb <= 0 else int(args.max_disk_gb * (1024**3))
+    )
+    packer = CudaSegmentPacker(
+        args.model_dir,
+        model_key=args.model_key,
+        aliases=aliases,
+        store_dir=args.store_dir,
+        max_disk_bytes=max_disk_bytes,
+        default_codec=args.default_codec,
+        chunk_size=args.chunk_size,
+        push_url=args.push_url,
+    )
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(packer))
+    logger.info("Listening on http://%s:%d", args.host, args.port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

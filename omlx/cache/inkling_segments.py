@@ -8,6 +8,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import tempfile
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -122,7 +125,7 @@ def _unwrap_inkling(model: Any) -> Any:
     return model
 
 
-def is_inkling_model(model: Any) -> bool:
+def is_segment_model(model: Any) -> bool:
     """Return True when ``model`` exposes NoPE global KV layers (Inkling 2 or Muse Glimmer)."""
     inner = _unwrap_inkling(model)
     if _is_muse_glimmer_model(inner):
@@ -134,6 +137,9 @@ def is_inkling_model(model: Any) -> bool:
         and hasattr(inner, "restore_cache")
         and hasattr(inner, "make_cache")
     )
+
+
+is_inkling_model = is_segment_model
 
 
 def _default_store_bytes() -> int:
@@ -184,7 +190,7 @@ def _extract_logits(out: Any) -> mx.array:
     return out.logits if hasattr(out, "logits") else out
 
 
-def _stitch_separator_ids(tokenizer: Any, index: int, seg: InklingSegment) -> list[int]:
+def _stitch_separator_ids(tokenizer: Any, index: int, seg: KVSegment) -> list[int]:
     label = seg.path or seg.segment_id[:12]
     return list(
         tokenizer.encode(
@@ -265,7 +271,7 @@ def _append_global_kv(
     inner: Any,
     cache: list,
     global_indices: list[int],
-    seg: InklingSegment,
+    seg: KVSegment,
     trim: int,
 ) -> int:
     mount_len = seg.tokens - trim
@@ -1114,8 +1120,11 @@ def _snapshot_tail(cache: list, global_indices: set[int]) -> tuple[dict, int]:
     return tail, nbytes
 
 
+_SAFE_SEGMENT_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
 @dataclass
-class InklingSegment:
+class KVSegment:
     """Compact quantized global NoPE KV slice for one framed document."""
 
     segment_id: str
@@ -1127,7 +1136,7 @@ class InklingSegment:
     tail_ids: np.ndarray
     kv_bytes: int
     codec: str = DEFAULT_SEGMENT_CODEC
-    tail: dict[int, tuple[str, int, tuple]] | None = None
+    tail: dict[int, tuple[str, Any, tuple]] | None = None
     tail_bytes: int = 0
 
     @property
@@ -1135,8 +1144,87 @@ class InklingSegment:
         return self.kv_bytes + self.tail_bytes + self.tail_ids.nbytes
 
 
-class InklingSegmentStore:
-    """Thread-safe LRU store of Inkling 2 NoPE KV segments with optional SSD backing."""
+InklingSegment = KVSegment
+
+
+def _segment_meta_dict(seg: KVSegment) -> dict[str, Any]:
+    return {
+        "segment_id": seg.segment_id,
+        "model_key": seg.model_key,
+        "frame": seg.frame,
+        "path": seg.path,
+        "tokens": seg.tokens,
+        "codec": seg.codec,
+        "codec_version": _CODEC_VERSIONS[seg.codec],
+        "kv_indices": sorted(seg.global_kv),
+        "quant_parts": len(next(iter(seg.global_kv.values()))[0]),
+        "k_parts": {str(idx): len(qk) for idx, (qk, _) in seg.global_kv.items()},
+        "v_parts": {str(idx): len(qv) for idx, (_, qv) in seg.global_kv.items()},
+    }
+
+
+def _segment_arrays_dict(seg: KVSegment) -> dict[str, mx.array]:
+    arrays: dict[str, mx.array] = {
+        "tail_ids": mx.array(seg.tail_ids, dtype=mx.int32)
+    }
+    for kv_idx, (qk, qv) in seg.global_kv.items():
+        for part_idx, arr in enumerate(qk):
+            arrays[f"k.{kv_idx}.{part_idx}"] = arr
+        for part_idx, arr in enumerate(qv):
+            arrays[f"v.{kv_idx}.{part_idx}"] = arr
+    return arrays
+
+
+def _deserialize_segment(meta: dict[str, Any], weights_path: Path) -> KVSegment:
+    seg_id = str(meta.get("segment_id", ""))
+    if not _SAFE_SEGMENT_ID.match(seg_id):
+        raise ValueError(f"Invalid segment_id: {seg_id!r}")
+    codec = str(meta.get("codec", CODEC_AFFINE4_G64))
+    if codec not in _SUPPORTED_CODECS:
+        raise ValueError(f"Unsupported segment codec: {codec!r}")
+    version = meta.get("codec_version")
+    if version is not None and int(version) != _CODEC_VERSIONS[codec]:
+        raise ValueError(
+            f"Unsupported codec_version {version!r} for codec {codec!r}"
+        )
+    default_parts = int(meta["quant_parts"])
+    k_parts_map = meta.get("k_parts")
+    v_parts_map = meta.get("v_parts")
+    if codec == CODEC_AFFINE4_G64 and default_parts != 3:
+        raise ValueError("affine4_g64 requires 3 quant parts")
+    if codec == CODEC_KIVI2_G64_SINK16 and default_parts not in (1, 4):
+        raise ValueError("kivi2_g64_sink16 requires 1 or 4 quant parts")
+    if codec in RHT_CODECS and (k_parts_map is None or v_parts_map is None):
+        raise ValueError(f"{codec} requires k_parts and v_parts metadata")
+    arrays = mx.load(str(weights_path))
+    # Invariant: materialize on the loading thread so lazy graphs never
+    # capture a CPU stream belonging to another thread.
+    mx.eval(list(arrays.values()))
+    global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
+    kv_bytes = 0
+    for kv_idx in meta["kv_indices"]:
+        nk = int(k_parts_map[str(kv_idx)]) if k_parts_map is not None else default_parts
+        nv = int(v_parts_map[str(kv_idx)]) if v_parts_map is not None else default_parts
+        qk = tuple(arrays[f"k.{kv_idx}.{p}"] for p in range(nk))
+        qv = tuple(arrays[f"v.{kv_idx}.{p}"] for p in range(nv))
+        global_kv[int(kv_idx)] = (qk, qv)
+        kv_bytes += sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
+    tail_ids = np.asarray(arrays["tail_ids"].tolist(), dtype=np.int32)
+    return KVSegment(
+        segment_id=seg_id,
+        model_key=str(meta["model_key"]),
+        frame=str(meta["frame"]),
+        path=str(meta.get("path", "")),
+        tokens=int(meta["tokens"]),
+        global_kv=global_kv,
+        tail_ids=tail_ids,
+        kv_bytes=kv_bytes,
+        codec=codec,
+    )
+
+
+class KVSegmentStore:
+    """Thread-safe LRU store of NoPE KV segments with optional SSD backing and remote upstream."""
 
     def __init__(
         self,
@@ -1144,9 +1232,10 @@ class InklingSegmentStore:
         disk_dir: str | Path | None = None,
         codec: str = DEFAULT_SEGMENT_CODEC,
         max_disk_bytes: int | None = None,
+        upstream_url: str | None = None,
     ):
         if codec not in _SUPPORTED_CODECS:
-            raise ValueError(f"Unsupported Inkling segment codec: {codec!r}")
+            raise ValueError(f"Unsupported KV segment codec: {codec!r}")
         self.codec = codec
         self.max_bytes = (
             _default_store_bytes() if max_bytes is None else max(0, int(max_bytes))
@@ -1154,6 +1243,7 @@ class InklingSegmentStore:
         self.max_disk_bytes = (
             None if max_disk_bytes is None else max(0, int(max_disk_bytes))
         )
+        self.upstream_url = upstream_url.rstrip("/") if upstream_url else None
         self.disk_dir = Path(disk_dir) if disk_dir else None
         if self.disk_dir is not None:
             self.disk_dir.mkdir(parents=True, exist_ok=True)
@@ -1162,13 +1252,15 @@ class InklingSegmentStore:
         self.disk_evictions = 0
         self.hits = 0
         self.misses = 0
-        self._segments: OrderedDict[str, InklingSegment] = OrderedDict()
+        self.upstream_fetches = 0
+        self._segments: OrderedDict[str, KVSegment] = OrderedDict()
         self._disk_entries: OrderedDict[str, int] = OrderedDict()
         self._sinks: dict[tuple[str, str], tuple[int, list]] = {}
         self._mounted_prefixes: OrderedDict[
             tuple[str, tuple[str, ...], str, int], tuple[list, int, int]
         ] = OrderedDict()
         self._lock = threading.Lock()
+        self._http: httpx.Client | None = None
         if self.disk_dir is not None:
             self._scan_disk_entries()
 
@@ -1264,36 +1356,47 @@ class InklingSegmentStore:
             except OSError:
                 pass
 
-    def _save_to_disk(self, seg: InklingSegment) -> None:
+    def _persist_raw_to_disk(
+        self, segment_id: str, meta_bytes: bytes, weights_bytes: bytes
+    ) -> None:
+        if self.disk_dir is None or self.max_disk_bytes == 0:
+            return
+        weights_path, meta_path = self._disk_paths(self.disk_dir, segment_id)
+        entry_bytes = len(weights_bytes) + len(meta_bytes)
+        if self.max_disk_bytes is not None and entry_bytes > self.max_disk_bytes:
+            return
+        tmp_weights = weights_path.with_name(f".{segment_id}.tmp.safetensors")
+        tmp_meta = meta_path.with_suffix(".json.tmp")
+        tmp_weights.write_bytes(weights_bytes)
+        tmp_meta.write_bytes(meta_bytes)
+        with self._lock:
+            old_bytes = self._disk_entries.pop(segment_id, 0)
+            if old_bytes:
+                self.disk_bytes -= old_bytes
+            to_unlink = self._evict_disk_locked(entry_bytes, protected=segment_id)
+        for w_path, m_path in to_unlink:
+            w_path.unlink(missing_ok=True)
+            m_path.unlink(missing_ok=True)
+        os.replace(tmp_weights, weights_path)
+        os.replace(tmp_meta, meta_path)
+        with self._lock:
+            prev = self._disk_entries.pop(segment_id, 0)
+            if prev:
+                self.disk_bytes -= prev
+            self._disk_entries[segment_id] = entry_bytes
+            self.disk_bytes += entry_bytes
+
+    def _save_to_disk(self, seg: KVSegment) -> None:
         if self.disk_dir is None or self.max_disk_bytes == 0:
             return
         weights_path, meta_path = self._disk_paths(self.disk_dir, seg.segment_id)
         if weights_path.is_file() and meta_path.is_file():
             self._touch_disk_entry(seg.segment_id, update_mtime=True)
             return
-        arrays: dict[str, mx.array] = {
-            "tail_ids": mx.array(seg.tail_ids, dtype=mx.int32)
-        }
-        for kv_idx, (qk, qv) in seg.global_kv.items():
-            for part_idx, arr in enumerate(qk):
-                arrays[f"k.{kv_idx}.{part_idx}"] = arr
-            for part_idx, arr in enumerate(qv):
-                arrays[f"v.{kv_idx}.{part_idx}"] = arr
+        arrays = _segment_arrays_dict(seg)
         tmp_weights = weights_path.with_name(f".{seg.segment_id}.tmp.safetensors")
         mx.save_safetensors(str(tmp_weights), arrays)
-        meta = {
-            "segment_id": seg.segment_id,
-            "model_key": seg.model_key,
-            "frame": seg.frame,
-            "path": seg.path,
-            "tokens": seg.tokens,
-            "codec": seg.codec,
-            "codec_version": _CODEC_VERSIONS[seg.codec],
-            "kv_indices": sorted(seg.global_kv),
-            "quant_parts": len(next(iter(seg.global_kv.values()))[0]),
-            "k_parts": {str(idx): len(qk) for idx, (qk, _) in seg.global_kv.items()},
-            "v_parts": {str(idx): len(qv) for idx, (_, qv) in seg.global_kv.items()},
-        }
+        meta = _segment_meta_dict(seg)
         tmp_meta = meta_path.with_suffix(".json.tmp")
         tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
         entry_bytes = tmp_weights.stat().st_size + tmp_meta.stat().st_size
@@ -1318,56 +1421,128 @@ class InklingSegmentStore:
             self._disk_entries[seg.segment_id] = entry_bytes
             self.disk_bytes += entry_bytes
 
-    def _load_from_disk(self, segment_id: str) -> InklingSegment | None:
-        if self.disk_dir is None:
+    def _load_from_disk(self, segment_id: str) -> KVSegment | None:
+        if self.disk_dir is None or not _SAFE_SEGMENT_ID.match(segment_id):
             return None
         weights_path, meta_path = self._disk_paths(self.disk_dir, segment_id)
         if not (weights_path.is_file() and meta_path.is_file()):
             return None
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            seg = _deserialize_segment(meta, weights_path)
+        except (OSError, ValueError, KeyError):
             return None
-        codec = str(meta.get("codec", CODEC_AFFINE4_G64))
-        if codec not in _SUPPORTED_CODECS:
-            return None
-        default_parts = int(meta["quant_parts"])
-        k_parts_map = meta.get("k_parts")
-        v_parts_map = meta.get("v_parts")
-        if codec == CODEC_AFFINE4_G64 and default_parts != 3:
-            return None
-        if codec == CODEC_KIVI2_G64_SINK16 and default_parts not in (1, 4):
-            return None
-        if codec in RHT_CODECS and (k_parts_map is None or v_parts_map is None):
-            return None
-        arrays = mx.load(str(weights_path))
-        # Invariant: materialize on the loading thread so lazy graphs never
-        # capture a CPU stream belonging to another thread.
-        mx.eval(list(arrays.values()))
-        global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
-        kv_bytes = 0
-        for kv_idx in meta["kv_indices"]:
-            nk = int(k_parts_map[str(kv_idx)]) if k_parts_map is not None else default_parts
-            nv = int(v_parts_map[str(kv_idx)]) if v_parts_map is not None else default_parts
-            qk = tuple(arrays[f"k.{kv_idx}.{p}"] for p in range(nk))
-            qv = tuple(arrays[f"v.{kv_idx}.{p}"] for p in range(nv))
-            global_kv[int(kv_idx)] = (qk, qv)
-            kv_bytes += sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
-        tail_ids = np.asarray(arrays["tail_ids"].tolist(), dtype=np.int32)
         self._touch_disk_entry(segment_id, update_mtime=True)
-        return InklingSegment(
-            segment_id=meta["segment_id"],
-            model_key=meta["model_key"],
-            frame=meta["frame"],
-            path=meta["path"],
-            tokens=int(meta["tokens"]),
-            global_kv=global_kv,
-            tail_ids=tail_ids,
-            kv_bytes=kv_bytes,
-            codec=codec,
-        )
+        return seg
 
-    def _insert(self, seg: InklingSegment) -> None:
+    def get_segment_meta(self, segment_id: str) -> dict[str, Any] | None:
+        """Return metadata JSON dict for ``segment_id`` without reading tensor weights."""
+        if not _SAFE_SEGMENT_ID.match(segment_id):
+            return None
+        with self._lock:
+            seg = self._segments.get(segment_id)
+        if seg is not None:
+            return _segment_meta_dict(seg)
+        if self.disk_dir is not None:
+            weights_path, meta_path = self._disk_paths(self.disk_dir, segment_id)
+            if weights_path.is_file() and meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    self._touch_disk_entry(segment_id, update_mtime=False)
+                    return meta
+                except (OSError, ValueError):
+                    return None
+        return None
+
+    def export_segment_bytes(
+        self, segment_id: str
+    ) -> tuple[dict[str, Any], bytes] | None:
+        """Return ``(meta_dict, safetensors_bytes)`` for ``segment_id`` from disk or RAM."""
+        if not _SAFE_SEGMENT_ID.match(segment_id):
+            return None
+        if self.disk_dir is not None:
+            weights_path, meta_path = self._disk_paths(self.disk_dir, segment_id)
+            if weights_path.is_file() and meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    weights = weights_path.read_bytes()
+                    self._touch_disk_entry(segment_id, update_mtime=False)
+                    return meta, weights
+                except (OSError, ValueError):
+                    pass
+        with self._lock:
+            seg = self._segments.get(segment_id)
+        if seg is None:
+            return None
+        meta = _segment_meta_dict(seg)
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as tmp:
+            mx.save_safetensors(tmp.name, _segment_arrays_dict(seg))
+            weights = Path(tmp.name).read_bytes()
+        return meta, weights
+
+    def import_segment_bytes(
+        self,
+        meta: dict[str, Any],
+        weights_bytes: bytes,
+        *,
+        expected_model_key: str | None = None,
+        expected_kv_indices: list[int] | None = None,
+    ) -> tuple[KVSegment, bool]:
+        """Validate and ingest a pre-packed segment directly into the store without prefill."""
+        seg_id = str(meta.get("segment_id", ""))
+        if not _SAFE_SEGMENT_ID.match(seg_id):
+            raise ValueError(f"Invalid segment_id: {seg_id!r}")
+        if expected_model_key is not None and meta.get("model_key") != expected_model_key:
+            raise ValueError(
+                f"Segment model_key {meta.get('model_key')!r} does not match {expected_model_key!r}"
+            )
+        if expected_kv_indices is not None and sorted(
+            int(i) for i in meta.get("kv_indices", [])
+        ) != sorted(expected_kv_indices):
+            raise ValueError("Segment kv_indices do not match target model global layers")
+        with self._lock:
+            existing = self._segments.get(seg_id)
+        if (
+            existing is not None
+            and existing.model_key == meta.get("model_key")
+            and existing.frame == meta.get("frame")
+        ):
+            return existing, False
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as tmp:
+            Path(tmp.name).write_bytes(weights_bytes)
+            seg = _deserialize_segment(meta, Path(tmp.name))
+        meta_bytes = json.dumps(meta).encode("utf-8")
+        self._persist_raw_to_disk(seg.segment_id, meta_bytes, weights_bytes)
+        self._insert(seg)
+        return seg, True
+
+    def _upstream_client(self) -> httpx.Client:
+        if self._http is None:
+            self._http = httpx.Client(timeout=30.0)
+        return self._http
+
+    def _fetch_from_upstream(self, segment_id: str) -> KVSegment | None:
+        if not self.upstream_url or not _SAFE_SEGMENT_ID.match(segment_id):
+            return None
+        client = self._upstream_client()
+        try:
+            r_meta = client.get(f"{self.upstream_url}/v1/segments/{segment_id}/meta")
+            if r_meta.status_code != 200:
+                return None
+            meta = r_meta.json()
+            r_weights = client.get(
+                f"{self.upstream_url}/v1/segments/{segment_id}/weights"
+            )
+            if r_weights.status_code != 200:
+                return None
+            seg, _ = self.import_segment_bytes(meta, r_weights.content)
+        except (httpx.HTTPError, ValueError, KeyError):
+            return None
+        with self._lock:
+            self.upstream_fetches += 1
+        return seg
+
+    def _insert(self, seg: KVSegment) -> None:
         with self._lock:
             existing = self._segments.pop(seg.segment_id, None)
             if existing is not None:
@@ -1428,13 +1603,25 @@ class InklingSegmentStore:
         segment_ids: list[str],
         frame: str = DEFAULT_SEGMENT_FRAME,
     ) -> list[str]:
-        """Return IDs from ``segment_ids`` not present for ``model_key`` and ``frame``."""
-        return [
+        """Return IDs from ``segment_ids`` not present locally or on the upstream store."""
+        local_missing = [
             sid for sid in segment_ids if not self.has_segment(sid, model_key, frame)
         ]
+        if not local_missing or not self.upstream_url:
+            return local_missing
+        try:
+            resp = self._upstream_client().post(
+                f"{self.upstream_url}/v1/segments/check",
+                json={"model": model_key, "segments": local_missing, "frame": frame},
+            )
+            if resp.status_code == 200:
+                return list(resp.json().get("missing", local_missing))
+        except (httpx.HTTPError, ValueError):
+            pass
+        return local_missing
 
-    def get(self, segment_id: str) -> InklingSegment | None:
-        """Fetch a segment by ID from RAM or SSD backing."""
+    def get(self, segment_id: str) -> KVSegment | None:
+        """Fetch a segment by ID from RAM, local SSD, or remote upstream store."""
         with self._lock:
             seg = self._segments.get(segment_id)
             if seg is not None:
@@ -1449,6 +1636,11 @@ class InklingSegmentStore:
             with self._lock:
                 self.hits += 1
             return loaded
+        fetched = self._fetch_from_upstream(segment_id)
+        if fetched is not None:
+            with self._lock:
+                self.hits += 1
+            return fetched
         with self._lock:
             self.misses += 1
         return None
@@ -1464,7 +1656,7 @@ class InklingSegmentStore:
         frame: str = DEFAULT_SEGMENT_FRAME,
         keep_tail: bool = False,
         codec: str | None = None,
-    ) -> tuple[InklingSegment, bool]:
+    ) -> tuple[KVSegment, bool]:
         """Build or reuse a content-addressed global NoPE KV segment."""
         inner = _unwrap_inkling(model)
         active_codec = self.codec if codec is None else codec
@@ -1533,7 +1725,7 @@ class InklingSegmentStore:
             else (None, 0)
         )
         window = _sliding_window_size(inner)
-        seg = InklingSegment(
+        seg = KVSegment(
             segment_id=seg_id,
             model_key=model_key,
             frame=frame,
@@ -1562,14 +1754,14 @@ class InklingSegmentStore:
         codec: str | None = None,
         max_batch: int = _MAX_PACK_BATCH,
         token_budget: int = _PACK_TOKEN_BUDGET,
-    ) -> list[tuple[InklingSegment, bool]]:
+    ) -> list[tuple[KVSegment, bool]]:
         """Build or reuse multiple framed segments using token-budgeted batched prefill and fused packing."""
         if not items:
             return []
         inner = _unwrap_inkling(model)
         active_codec = self.codec if codec is None else codec
         if active_codec not in _SUPPORTED_CODECS:
-            raise ValueError(f"Unsupported Inkling segment codec: {active_codec!r}")
+            raise ValueError(f"Unsupported KV segment codec: {active_codec!r}")
         if keep_tail or len(items) == 1:
             return [
                 self.build_segment(
@@ -1585,7 +1777,7 @@ class InklingSegmentStore:
                 for path, content in items
             ]
 
-        results: list[tuple[InklingSegment, bool] | None] = [None] * len(items)
+        results: list[tuple[KVSegment, bool] | None] = [None] * len(items)
         pending: list[tuple[int, str, str, str, list[int]]] = []
         seen_pending: dict[str, int] = {}
         dup_of: list[tuple[int, int]] = []
@@ -1685,7 +1877,7 @@ class InklingSegmentStore:
                         sum(a.nbytes for a in qk) + sum(a.nbytes for a in qv)
                         for qk, qv in f_kv.values()
                     )
-                    seg = InklingSegment(
+                    seg = KVSegment(
                         segment_id=seg_id,
                         model_key=model_key,
                         frame=frame,
@@ -1721,7 +1913,7 @@ class InklingSegmentStore:
         """Stitch segments into an Inkling 2 cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
         if not segment_ids:
             raise ValueError("segments must be a non-empty list")
-        segments: list[InklingSegment] = []
+        segments: list[KVSegment] = []
         missing: list[str] = []
         for seg_id in segment_ids:
             seg = self.get(seg_id)
@@ -2382,4 +2574,8 @@ class InklingSegmentStore:
                 "disk_evictions": self.disk_evictions,
                 "hits": self.hits,
                 "misses": self.misses,
+                "upstream_fetches": self.upstream_fetches,
             }
+
+
+InklingSegmentStore = KVSegmentStore

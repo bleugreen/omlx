@@ -1991,3 +1991,171 @@ def test_rht_codec_luts_and_pack_unpack_safe_on_worker_thread():
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(_run_in_worker).result()
+
+
+def test_kv_segment_store_rename_aliases_and_remote_sync_endpoints(tmp_path, monkeypatch):
+    import httpx
+    from omlx.cache.kv_segments import (
+        InklingSegment,
+        InklingSegmentStore,
+        KVSegment,
+        KVSegmentStore,
+        is_inkling_model,
+        is_segment_model,
+    )
+
+    assert KVSegment is InklingSegment
+    assert KVSegmentStore is InklingSegmentStore
+    assert is_segment_model is is_inkling_model
+    assert server.get_segment_store is server.get_inkling_segment_store
+
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+    assert is_segment_model(model)
+
+    upstream_dir = tmp_path / "upstream"
+    downstream_dir = tmp_path / "downstream"
+    upstream = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=upstream_dir,
+        codec=CODEC_RHT_LM_K3V2,
+    )
+    seg, built = upstream.build_segment(
+        model, tok, "tiny-model", "src/lib.rs", "pub const MAGIC: u32 = 42;"
+    )
+    assert built is True
+
+    exported = upstream.export_segment_bytes(seg.segment_id)
+    assert exported is not None
+    meta, weights = exported
+    assert meta["segment_id"] == seg.segment_id
+    assert meta["model_key"] == "tiny-model"
+    assert len(weights) > 0
+    assert upstream.get_segment_meta(seg.segment_id) == meta
+
+    # Direct import_segment_bytes + idempotency + validation checks.
+    direct = KVSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path / "direct")
+    with pytest.raises(ValueError, match="model_key"):
+        direct.import_segment_bytes(meta, weights, expected_model_key="other-model")
+    with pytest.raises(ValueError, match="kv_indices"):
+        direct.import_segment_bytes(meta, weights, expected_kv_indices=[99])
+    imp_seg, imported = direct.import_segment_bytes(
+        meta, weights, expected_model_key="tiny-model", expected_kv_indices=[0]
+    )
+    assert imported is True and imp_seg.segment_id == seg.segment_id
+    _, imported_again = direct.import_segment_bytes(meta, weights)
+    assert imported_again is False
+
+    # HTTP endpoints: GET /meta, GET /weights, POST /import, GET /stats.
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", upstream)
+    assert server._server_state.segment_store is upstream
+    monkeypatch.setattr(server._server_state, "api_key", None)
+    client = TestClient(server.app)
+
+    r_meta = client.get(f"/v1/segments/{seg.segment_id}/meta")
+    assert r_meta.status_code == 200
+    assert r_meta.json()["segment_id"] == seg.segment_id
+
+    r_weights = client.get(f"/v1/segments/{seg.segment_id}/weights")
+    assert r_weights.status_code == 200
+    assert r_weights.content == weights
+
+    assert client.get("/v1/segments/doesnotexist/meta").status_code == 404
+    assert client.get("/v1/segments/doesnotexist/weights").status_code == 404
+
+    # Switch server to fresh downstream store and push via POST /v1/segments/import.
+    pushed_store = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024, disk_dir=tmp_path / "pushed"
+    )
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", pushed_store)
+    meta_b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+    r_imp = client.post(
+        "/v1/segments/import",
+        content=weights,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Segment-Meta-B64": meta_b64,
+        },
+    )
+    assert r_imp.status_code == 200
+    assert r_imp.json()["imported"] is True
+    assert r_imp.json()["segment"] == seg.segment_id
+    assert pushed_store.has_segment(seg.segment_id, "tiny-model")
+
+    # Missing header or empty body -> 400.
+    assert client.post("/v1/segments/import", content=weights).status_code == 400
+    assert (
+        client.post(
+            "/v1/segments/import",
+            content=b"",
+            headers={"X-Segment-Meta": json.dumps(meta)},
+        ).status_code
+        == 400
+    )
+
+    r_stats = client.get("/v1/segments/stats")
+    assert r_stats.status_code == 200
+    assert r_stats.json()["segments"] == 1
+    assert r_stats.json()["upstream_fetches"] == 0
+
+    # Pull-on-miss via upstream_url: downstream store starts completely empty,
+    # resolves missing_segments against upstream, pulls weights over HTTP, and
+    # scores + generates with zero local prefill.
+    def _mock_upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/segments/check":
+            body = json.loads(request.content)
+            miss = upstream.missing_segments(
+                body["model"], body["segments"], body.get("frame", "file_v1")
+            )
+            return httpx.Response(200, json={"missing": miss})
+        if path.endswith("/meta"):
+            sid = path.split("/")[-2]
+            m = upstream.get_segment_meta(sid)
+            return httpx.Response(200, json=m) if m else httpx.Response(404)
+        if path.endswith("/weights"):
+            sid = path.split("/")[-2]
+            exp = upstream.export_segment_bytes(sid)
+            return httpx.Response(200, content=exp[1]) if exp else httpx.Response(404)
+        return httpx.Response(404)
+
+    downstream = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=downstream_dir,
+        codec=CODEC_RHT_LM_K3V2,
+        upstream_url="http://packer.test:8010",
+    )
+    downstream._http = httpx.Client(transport=httpx.MockTransport(_mock_upstream))
+
+    assert downstream.missing_segments("tiny-model", [seg.segment_id, "absent"]) == [
+        "absent"
+    ]
+    assert downstream.stats()["segments"] == 0
+
+    out = downstream.decide_segments(
+        model,
+        tok,
+        "tiny-model",
+        [seg.segment_id],
+        [
+            PredicateQuestion(
+                type="predicate", name="has_magic", instructions="Does MAGIC equal 42?"
+            )
+        ],
+    )
+    assert out["cached_tokens"] > 0
+    assert downstream.stats()["upstream_fetches"] == 1
+    assert downstream.has_segment(seg.segment_id, "tiny-model")
+    assert (downstream_dir / f"{seg.segment_id}.safetensors").is_file()
+
+    # Second call hits local RAM without another upstream fetch.
+    out2 = downstream.generate_segments(
+        model,
+        tok,
+        "tiny-model",
+        [seg.segment_id],
+        [{"role": "user", "content": "What is MAGIC?"}],
+        max_tokens=4,
+    )
+    assert out2["cached_tokens"] > 0
+    assert downstream.stats()["upstream_fetches"] == 1

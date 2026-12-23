@@ -40,6 +40,7 @@ The server provides:
 
 import argparse
 import asyncio
+import base64
 import importlib
 import importlib.util
 import inspect
@@ -201,12 +202,14 @@ from .api.systemone_models import (
     SegmentCreateRequest,
     SystemOneRequest,
 )
-from .cache.inkling_segments import (
+from .cache.kv_segments import (
     DEFAULT_SEGMENT_FRAME,
     InklingAdapterRegistry,
     InklingSegmentStore,
+    KVSegmentStore,
     SegmentMissingError,
     is_inkling_model,
+    is_segment_model,
 )
 from .lora_adapters import AdapterError
 from .engine_core import get_mlx_executor
@@ -357,7 +360,7 @@ class ServerState:
     process_memory_enforcer: Optional[object] = None  # ProcessMemoryEnforcer
     gpu_power_limiter: Optional[gpu_power.GpuPowerLimiter] = None
     responses_store: ResponseStore = field(default_factory=ResponseStore)
-    inkling_segment_store: Optional[InklingSegmentStore] = None
+    inkling_segment_store: Optional[KVSegmentStore] = None
     inkling_adapter_registry: Optional[InklingAdapterRegistry] = None
     oq_manager: Optional[object] = None  # OQManager
     hf_uploader: Optional[object] = None  # HFUploader
@@ -369,6 +372,14 @@ class ServerState:
     # running, but routes, navigation, and Bonjour switch together on restart.
     distributed_inference_enabled: bool = False
 
+    @property
+    def segment_store(self) -> Optional[KVSegmentStore]:
+        return self.inkling_segment_store
+
+    @segment_store.setter
+    def segment_store(self, value: Optional[KVSegmentStore]) -> None:
+        self.inkling_segment_store = value
+
 
 # Global server state instance
 _server_state: ServerState = ServerState()
@@ -379,13 +390,14 @@ def get_server_state() -> ServerState:
     return _server_state
 
 
-def get_inkling_segment_store() -> InklingSegmentStore:
+def get_segment_store() -> KVSegmentStore:
     if _server_state.inkling_segment_store is None:
         pool = _server_state.engine_pool
         cfg = None if pool is None else getattr(pool, "_scheduler_config", None)
         disk_dir = None
         max_bytes = None
         max_disk_bytes = None
+        upstream_url = None
         if cfg is not None:
             ssd_dir = getattr(cfg, "paged_ssd_cache_dir", None)
             if ssd_dir and not getattr(cfg, "hot_cache_only", False):
@@ -400,10 +412,17 @@ def get_inkling_segment_store() -> InklingSegmentStore:
                 ssd_max = int(getattr(cfg, "paged_ssd_cache_max_size", 0) or 0)
                 if ssd_max > 0:
                     max_disk_bytes = ssd_max
-        _server_state.inkling_segment_store = InklingSegmentStore(
-            max_bytes=max_bytes, disk_dir=disk_dir, max_disk_bytes=max_disk_bytes
+            upstream_url = getattr(cfg, "segment_upstream_url", None) or None
+        _server_state.inkling_segment_store = KVSegmentStore(
+            max_bytes=max_bytes,
+            disk_dir=disk_dir,
+            max_disk_bytes=max_disk_bytes,
+            upstream_url=upstream_url,
         )
     return _server_state.inkling_segment_store
+
+
+get_inkling_segment_store = get_segment_store
 
 
 def get_inkling_adapter_registry() -> InklingAdapterRegistry:
@@ -441,15 +460,18 @@ def _is_segment_state(state: object) -> bool:
     return isinstance(state, dict) and isinstance(state.get("segments"), list)
 
 
-def _require_inkling_model(engine: object, detail: str):
+def _require_segment_model(engine: object, detail: str):
     model = (
         getattr(engine, "model", None)
         or getattr(engine, "_model", None)
         or getattr(engine, "_vlm_model", None)
     )
-    if model is None or not is_inkling_model(model):
+    if model is None or not is_segment_model(model):
         raise HTTPException(status_code=400, detail=detail)
     return model
+
+
+_require_inkling_model = _require_segment_model
 
 
 def get_engine_pool() -> EnginePool:
@@ -4833,15 +4855,15 @@ async def create_segment(
     request: SegmentCreateRequest,
     _: bool = Depends(verify_inference_api_key),
 ):
-    """Build or reuse a content-addressed NoPE KV segment for an Inkling 2 model."""
+    """Build or reuse a content-addressed NoPE KV segment."""
     lease = _LLMEngineLease()
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
-        model = _require_inkling_model(
+        model = _require_segment_model(
             engine, "KV segments require an Inkling 2 or Muse Glimmer model."
         )
         model_key = _serving_model_id(lease, request.model)
-        store = get_inkling_segment_store()
+        store = get_segment_store()
         loop = asyncio.get_running_loop()
         try:
             seg, built = await loop.run_in_executor(
@@ -4876,15 +4898,15 @@ async def check_segments(
     request: SegmentCheckRequest,
     _: bool = Depends(verify_inference_api_key),
 ):
-    """Check which segment IDs are warm in RAM or on SSD without loading tensors."""
+    """Check which segment IDs are warm in RAM, on SSD, or on upstream store."""
     lease = _LLMEngineLease()
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
-        _require_inkling_model(
+        _require_segment_model(
             engine, "KV segments require an Inkling 2 or Muse Glimmer model."
         )
         model_key = _serving_model_id(lease, request.model)
-        store = get_inkling_segment_store()
+        store = get_segment_store()
         segment_ids = [str(s) for s in request.segments]
         missing = store.missing_segments(model_key, segment_ids, request.frame)
         missing_set = set(missing)
@@ -4899,6 +4921,100 @@ async def check_segments(
         await lease.release()
 
 
+@app.get("/v1/segments/stats")
+async def segment_store_stats(_: bool = Depends(verify_inference_api_key)):
+    """Return KVSegmentStore RAM, SSD, hit/miss, and upstream fetch counters."""
+    store = get_segment_store()
+    return {
+        **store.stats(),
+        "upstream_url": store.upstream_url,
+    }
+
+
+@app.post("/v1/segments/import")
+async def import_segment(
+    http_request: FastAPIRequest,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Ingest a pre-packed NoPE KV segment (raw safetensors body + JSON meta header)."""
+    meta_b64 = http_request.headers.get("x-segment-meta-b64")
+    meta_raw = http_request.headers.get("x-segment-meta")
+    if meta_b64:
+        try:
+            meta = json.loads(base64.b64decode(meta_b64).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid X-Segment-Meta-B64 header: {e}"
+            ) from e
+    elif meta_raw:
+        try:
+            meta = json.loads(meta_raw)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid X-Segment-Meta header: {e}"
+            ) from e
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing X-Segment-Meta or X-Segment-Meta-B64 header.",
+        )
+    if not isinstance(meta, dict):
+        raise HTTPException(status_code=400, detail="Segment metadata must be a JSON object.")
+
+    weights_bytes = await http_request.body()
+    if not weights_bytes:
+        raise HTTPException(status_code=400, detail="Segment weights body cannot be empty.")
+
+    store = get_segment_store()
+    loop = asyncio.get_running_loop()
+    try:
+        seg, imported = await loop.run_in_executor(
+            get_mlx_executor(),
+            lambda: store.import_segment_bytes(meta, weights_bytes),
+        )
+    except (ValueError, KeyError, RuntimeError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "segment": seg.segment_id,
+        "tokens": seg.tokens,
+        "bytes": seg.kv_bytes,
+        "imported": imported,
+        "codec": seg.codec,
+        "frame": seg.frame,
+    }
+
+
+@app.get("/v1/segments/{segment_id}/meta")
+async def get_segment_meta_endpoint(
+    segment_id: str,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Return JSON metadata for a locally stored KV segment."""
+    store = get_segment_store()
+    meta = store.get_segment_meta(segment_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Segment not found: {segment_id}")
+    return meta
+
+
+@app.get("/v1/segments/{segment_id}/weights")
+async def get_segment_weights_endpoint(
+    segment_id: str,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Return raw safetensors bytes for a locally stored KV segment."""
+    store = get_segment_store()
+    loop = asyncio.get_running_loop()
+    exported = await loop.run_in_executor(
+        get_mlx_executor(),
+        lambda: store.export_segment_bytes(segment_id),
+    )
+    if exported is None:
+        raise HTTPException(status_code=404, detail=f"Segment not found: {segment_id}")
+    _, weights = exported
+    return Response(content=weights, media_type="application/octet-stream")
+
+
 async def _inkling_segment_decisions(
     request: SystemOneRequest,
     decision_request: DecisionRequest,
@@ -4908,7 +5024,7 @@ async def _inkling_segment_decisions(
     adapter_names: set[str] | None = None,
 ):
     engine = await get_engine_for_model(request.model, lease=lease)
-    model = _require_inkling_model(
+    model = _require_segment_model(
         engine,
         "Mounted segments and dynamic aLoRA adapters require an Inkling 2 or Muse Glimmer model.",
     )
@@ -4928,7 +5044,7 @@ async def _inkling_segment_decisions(
             else json.dumps(request.state, ensure_ascii=False)
         )
         frame = DEFAULT_SEGMENT_FRAME
-    store = get_inkling_segment_store()
+    store = get_segment_store()
     if segment_ids:
         missing = store.missing_segments(model_key, segment_ids, frame)
         if missing:
@@ -5025,11 +5141,11 @@ async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest
     lease = _LLMEngineLease()
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
-        model = _require_inkling_model(
+        model = _require_segment_model(
             engine, "Mounted segments require an Inkling 2 or Muse Glimmer model."
         )
         model_key = _serving_model_id(lease, request.model)
-        store = get_inkling_segment_store()
+        store = get_segment_store()
         segment_ids = [str(s) for s in request.segments]
         missing = store.missing_segments(model_key, segment_ids, request.segment_frame)
         if missing:

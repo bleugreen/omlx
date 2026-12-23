@@ -515,6 +515,8 @@ def serve_command(args):
             scheduler_config.paged_ssd_cache_max_size = 0
             scheduler_config.segment_disk_cache_max_size = 0
             cache_max_size_bytes = 0
+        if getattr(args, "segment_upstream_url", None):
+            scheduler_config.segment_upstream_url = str(args.segment_upstream_url)
 
         # Hot cache: CLI arg > settings
         if paged_ssd_cache_dir:
@@ -1465,7 +1467,13 @@ Example directory structure:
         "--segment-disk-cache-max-size",
         type=str,
         default=None,
-        help="Maximum on-disk Inkling segment store size (e.g., '20GB'). Defaults to --paged-ssd-cache-max-size.",
+        help="Maximum on-disk KVSegmentStore size (e.g., '20GB'). Defaults to --paged-ssd-cache-max-size.",
+    )
+    serve_parser.add_argument(
+        "--segment-upstream-url",
+        type=str,
+        default=None,
+        help="Optional remote KVSegmentStore base URL (e.g., 'http://10.20.20.40:8010') for pull-on-miss segment mounting.",
     )
     serve_parser.add_argument(
         "--hot-cache-max-size",

@@ -412,6 +412,10 @@ def _unpack_indices_mlx(packed: mx.array, bits: int, dim: int) -> mx.array:
     raise ValueError(f"Unsupported RHT Lloyd-Max bit width: {bits}")
 
 
+def _is_metal_gpu() -> bool:
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
 def _pack_rht_tensor(
     x: mx.array,
     bits: int,
@@ -426,7 +430,7 @@ def _pack_rht_tensor(
     if (
         dim == 128
         and x.dtype == mx.bfloat16
-        and mx.default_device() == mx.gpu
+        and _is_metal_gpu()
         and (prev is None or prev.dtype == mx.bfloat16)
     ):
         kern, dummy_bf16 = _get_pack_kernel()
@@ -505,7 +509,7 @@ def _unpack_rht_tensor(
     if (
         dim == 128
         and out_dtype == mx.bfloat16
-        and mx.default_device() == mx.gpu
+        and _is_metal_gpu()
         and (sink is None or sink.dtype == mx.bfloat16)
     ):
         kernel, dummy_f16, dummy_bf16 = _get_kernel()
@@ -569,7 +573,7 @@ def _unpack_rht_direct_parts(
         and dim == 128
         and out_dtype == mx.bfloat16
         and sink.dtype == mx.bfloat16
-        and mx.default_device() == mx.gpu
+        and _is_metal_gpu()
     ):
         kern, dummy_f16, dummy_bf16 = _get_direct8_kernel()
         _, sign_mask = _sign_vectors(dim)
