@@ -20,27 +20,28 @@ LOOP_CHAIN_CODECS = frozenset({CODEC_CHAINLOOP_K322_V2, CODEC_MIDLOOP_K322_V2})
 #   D_2 = 0.11748 -> 1/(1 - D_2) = 1.13312 (K dot-product unbiased),
 #                    1/sqrt(1 - D_2) = 1.06448 (unit-RMS V unbiased)
 #   D_3 = 0.03454 -> 1/(1 - D_3) = 1.03578 (K dot-product unbiased)
-_LM_2_F32 = mx.array([-1.510418, -0.452780, 0.452780, 1.510418], dtype=mx.float32)
-_LM_3_F32 = mx.array(
-    [
-        -2.151946,
-        -1.343909,
-        -0.756005,
-        -0.245094,
-        0.245094,
-        0.756005,
-        1.343909,
-        2.151946,
-    ],
-    dtype=mx.float32,
+_LM_2_VALS = (-1.510418, -0.452780, 0.452780, 1.510418)
+_LM_3_VALS = (
+    -2.151946,
+    -1.343909,
+    -0.756005,
+    -0.245094,
+    0.245094,
+    0.756005,
+    1.343909,
+    2.151946,
 )
 _DEBIAS_K3 = 1.0 / (1.0 - 0.03454)
 _DEBIAS_K2 = 1.0 / (1.0 - 0.11748)
 _DEBIAS_V2_RMS = 1.0 / math.sqrt(1.0 - 0.11748)
+# Invariant: build all module-level LUTs as leaf host arrays (never lazy MLX ops)
+# so ThreadPoolExecutor workers evaluating them never touch a main-thread stream.
+_LM_2_F32 = mx.array(_LM_2_VALS, dtype=mx.float32)
+_LM_3_F32 = mx.array(_LM_3_VALS, dtype=mx.float32)
 _LM_MAP = {2: _LM_2_F32, 3: _LM_3_F32}
-_LM_3_K_DEBIAS = _LM_3_F32 * _DEBIAS_K3
-_LM_2_K_DEBIAS = _LM_2_F32 * _DEBIAS_K2
-_LM_2_V_RMS = _LM_2_F32 * _DEBIAS_V2_RMS
+_LM_3_K_DEBIAS = mx.array([x * _DEBIAS_K3 for x in _LM_3_VALS], dtype=mx.float32)
+_LM_2_K_DEBIAS = mx.array([x * _DEBIAS_K2 for x in _LM_2_VALS], dtype=mx.float32)
+_LM_2_V_RMS = mx.array([x * _DEBIAS_V2_RMS for x in _LM_2_VALS], dtype=mx.float32)
 
 _SHIFTS_2 = mx.array([0, 2, 4, 6], dtype=mx.uint8)
 _SHIFTS_3 = mx.array([0, 3, 6, 9, 12, 15, 18, 21], dtype=mx.uint32)
@@ -351,8 +352,8 @@ def _get_kernel():
             header=_FWHT128_HEADER,
             source=_PACK_SOURCE,
         )
-        _DUMMY_F16 = mx.zeros((1,), dtype=mx.float16)
-        _DUMMY_BF16 = mx.zeros((1,), dtype=mx.bfloat16)
+        _DUMMY_F16 = mx.array([0.0], dtype=mx.float16)
+        _DUMMY_BF16 = mx.array([0.0], dtype=mx.bfloat16)
     return _KERNEL, _DUMMY_F16, _DUMMY_BF16
 
 

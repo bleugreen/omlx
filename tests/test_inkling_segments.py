@@ -1942,3 +1942,52 @@ def test_muse_glimmer_nope_segment_store_rht_decide_and_chat(monkeypatch, tmp_pa
     )
     assert r_chat.status_code == 200
     assert r_chat.json()["usage"]["prompt_tokens"] > 0
+
+
+def test_rht_codec_luts_and_pack_unpack_safe_on_worker_thread():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omlx.cache.inkling_rht_codec import (
+        CODEC_MIDLOOP_K322_V2,
+        CODEC_RHT_LM_K3V2,
+        _codec_luts,
+        mount_rht_segments,
+        pack_global_kv_rht,
+    )
+
+    def _run_in_worker():
+        mx.random.seed(41)
+        for codec in (CODEC_RHT_LM_K3V2, CODEC_MIDLOOP_K322_V2):
+            luts = _codec_luts(codec)
+            mx.eval(*luts)
+            raw = {
+                0: (
+                    mx.random.normal((1, 2, 16, 128)).astype(mx.bfloat16),
+                    mx.random.normal((1, 2, 16, 128)).astype(mx.bfloat16),
+                ),
+                1: (
+                    mx.random.normal((1, 2, 16, 128)).astype(mx.bfloat16),
+                    mx.random.normal((1, 2, 16, 128)).astype(mx.bfloat16),
+                ),
+            }
+            parents = {1: 0} if codec == CODEC_MIDLOOP_K322_V2 else {}
+            packed = pack_global_kv_rht(raw, [0, 1], codec, parents)
+            mx.eval([a for pair in packed.values() for part in pair for a in part])
+            sink = [
+                SimpleNamespace(
+                    keys=mx.zeros((1, 2, 4, 128), dtype=mx.bfloat16),
+                    values=mx.zeros((1, 2, 4, 128), dtype=mx.bfloat16),
+                ),
+                SimpleNamespace(
+                    keys=mx.zeros((1, 2, 4, 128), dtype=mx.bfloat16),
+                    values=mx.zeros((1, 2, 4, 128), dtype=mx.bfloat16),
+                ),
+            ]
+            seg = SimpleNamespace(global_kv=packed, codec=codec, tokens=16)
+            mounted, to_eval = mount_rht_segments(sink, 4, [0, 1], [seg], 0, codec, parents)
+            mx.eval(to_eval)
+            assert mounted[0][0].shape == (1, 2, 20, 128)
+            assert mounted[1][1].shape == (1, 2, 20, 128)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(_run_in_worker).result()
