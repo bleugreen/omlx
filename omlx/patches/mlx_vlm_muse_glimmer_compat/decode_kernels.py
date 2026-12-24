@@ -10,6 +10,8 @@ from typing import Any, Optional, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.oqh import trellis
+
 _MAX_HEAD_DIM = 256
 
 _PREP_QKV_SRC = """
@@ -94,7 +96,7 @@ def _f32_scalar(value: float) -> mx.array:
 
 def _views_match(linears: Sequence[nn.Module], views: tuple[mx.array, ...]) -> bool:
     for m, v in zip(linears, views):
-        if m.get("weight") is not v:
+        if m.get("weight", m.get("tq_words")) is not v:
             return False
     return True
 
@@ -171,6 +173,14 @@ def stacked_linear(
         fused = nn.Linear.__new__(nn.Linear)
         nn.Module.__init__(fused)
         fused.weight = weight
+        first.__dict__[slot] = (views, fused)
+        return fused
+
+    if kind is trellis.TrellisLinear:
+        if any(type(m) is not trellis.TrellisLinear for m in linears):
+            return None
+        fused = trellis.bank(list(linears), slot)
+        views = tuple(m.tq_words for m in linears)
         first.__dict__[slot] = (views, fused)
         return fused
 
