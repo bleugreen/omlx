@@ -515,8 +515,14 @@ def serve_command(args):
             scheduler_config.paged_ssd_cache_max_size = 0
             scheduler_config.segment_disk_cache_max_size = 0
             cache_max_size_bytes = 0
-        if getattr(args, "segment_upstream_url", None):
-            scheduler_config.segment_upstream_url = str(args.segment_upstream_url)
+        raw_upstreams = getattr(args, "segment_upstream_url", None)
+        if raw_upstreams:
+            if isinstance(raw_upstreams, (list, tuple)):
+                joined = ",".join(str(u) for u in raw_upstreams if u)
+            else:
+                joined = str(raw_upstreams)
+            if joined:
+                scheduler_config.segment_upstream_url = joined
 
         # Hot cache: CLI arg > settings
         if paged_ssd_cache_dir:
@@ -1471,9 +1477,10 @@ Example directory structure:
     )
     serve_parser.add_argument(
         "--segment-upstream-url",
-        type=str,
+        action="append",
         default=None,
-        help="Optional remote KVSegmentStore base URL (e.g., 'http://10.20.20.40:8010') for pull-on-miss segment mounting.",
+        help="Optional remote KVSegmentStore base URL(s), comma-separated or repeated "
+        "(e.g., 'http://10.20.20.40:8010,http://10.20.20.41:8010') for parallel pull-on-miss segment mounting.",
     )
     serve_parser.add_argument(
         "--hot-cache-max-size",

@@ -2311,7 +2311,7 @@ class SchedulerConfig:
     hot_cache_write_through: bool = False
     paged_ssd_cache_max_size: int = 100 * 1024 * 1024 * 1024  # 100GB default
     segment_disk_cache_max_size: int | None = None  # Falls back to paged_ssd_cache_max_size
-    segment_upstream_url: str | None = None  # Optional remote KVSegmentStore URL (pull-on-miss)
+    segment_upstream_url: str | None = None  # Optional comma-separated remote KVSegmentStore URL(s) (pull-on-miss)
     paged_ssd_cache_auto_size: bool = False
     hot_cache_max_size: int = 0  # In-memory hot cache size in bytes (0 = disabled)
     decision_prefix_cache_bytes: int | None = None

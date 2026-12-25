@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import tempfile
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +58,25 @@ FRAME_CHAT_DIRECT = "frame/2.4"
 CODEC_AFFINE4_G64 = "affine4_g64"
 CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
 DEFAULT_SEGMENT_CODEC = CODEC_AFFINE4_G64
+_MAX_UPSTREAM_HINTS = 65536
+_MAX_UPSTREAM_FETCH_WORKERS = 8
+_UPSTREAM_CHECK_TIMEOUT = httpx.Timeout(5.0, connect=2.0)
+logger = logging.getLogger(__name__)
+
+
+def _parse_upstream_urls(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    items = [raw] if isinstance(raw, str) else list(raw)
+    urls: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for part in str(item).split(","):
+            url = part.strip().rstrip("/")
+            if url and url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return tuple(urls)
 _SUPPORTED_CODECS = frozenset(
     {
         CODEC_AFFINE4_G64,
@@ -1393,7 +1415,7 @@ class KVSegmentStore:
         disk_dir: str | Path | None = None,
         codec: str = DEFAULT_SEGMENT_CODEC,
         max_disk_bytes: int | None = None,
-        upstream_url: str | None = None,
+        upstream_url: str | Sequence[str] | None = None,
     ):
         if codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported KV segment codec: {codec!r}")
@@ -1404,7 +1426,10 @@ class KVSegmentStore:
         self.max_disk_bytes = (
             None if max_disk_bytes is None else max(0, int(max_disk_bytes))
         )
-        self.upstream_url = upstream_url.rstrip("/") if upstream_url else None
+        self.upstream_urls: tuple[str, ...] = _parse_upstream_urls(upstream_url)
+        self.upstream_url: str | None = (
+            ",".join(self.upstream_urls) if self.upstream_urls else None
+        )
         self.disk_dir = Path(disk_dir) if disk_dir else None
         if self.disk_dir is not None:
             self.disk_dir.mkdir(parents=True, exist_ok=True)
@@ -1416,6 +1441,8 @@ class KVSegmentStore:
         self.upstream_fetches = 0
         self._segments: OrderedDict[str, KVSegment] = OrderedDict()
         self._disk_entries: OrderedDict[str, int] = OrderedDict()
+        self._upstream_hints: OrderedDict[str, str] = OrderedDict()
+        self._upstream_rr = 0
         self._sinks: dict[tuple[str, str], tuple[int, list]] = {}
         self._custom_sinks: OrderedDict[tuple[str, str], tuple[int, list]] = (
             OrderedDict()
@@ -1714,29 +1741,337 @@ class KVSegmentStore:
 
     def _upstream_client(self) -> httpx.Client:
         if self._http is None:
-            self._http = httpx.Client(timeout=30.0)
+            self._http = httpx.Client(
+                timeout=httpx.Timeout(30.0, connect=3.0),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
         return self._http
 
-    def _fetch_from_upstream(self, segment_id: str) -> KVSegment | None:
-        if not self.upstream_url or not _SAFE_SEGMENT_ID.match(segment_id):
-            return None
+    def _record_upstream_hint(self, segment_id: str, url: str) -> None:
+        with self._lock:
+            self._upstream_hints[segment_id] = url
+            self._upstream_hints.move_to_end(segment_id)
+            while len(self._upstream_hints) > _MAX_UPSTREAM_HINTS:
+                self._upstream_hints.popitem(last=False)
+
+    def _get_upstream_hint(self, segment_id: str) -> str | None:
+        with self._lock:
+            url = self._upstream_hints.get(segment_id)
+            if url is not None:
+                self._upstream_hints.move_to_end(segment_id)
+            return url
+
+    def _drop_upstream_hint(self, segment_id: str, url: str) -> None:
+        with self._lock:
+            if self._upstream_hints.get(segment_id) == url:
+                self._upstream_hints.pop(segment_id, None)
+
+    def _check_upstreams(
+        self,
+        model_key: str,
+        segment_ids: list[str],
+        frame: str,
+        *,
+        urls: Sequence[str] | None = None,
+    ) -> dict[str, list[str]]:
+        target_urls = tuple(urls) if urls is not None else self.upstream_urls
+        if not segment_ids or not target_urls:
+            return {}
+        client = self._upstream_client()
+        requested = list(dict.fromkeys(segment_ids))
+        requested_set = set(requested)
+        payload = {"model": model_key, "segments": requested, "frame": frame}
+
+        def _check_one(url: str) -> tuple[str, list[str]]:
+            try:
+                resp = client.post(
+                    f"{url}/v1/segments/check",
+                    json=payload,
+                    timeout=_UPSTREAM_CHECK_TIMEOUT,
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        "Upstream segment check failed for %s: HTTP %s",
+                        url,
+                        resp.status_code,
+                    )
+                    return url, []
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("present"), list):
+                    present = [
+                        str(s) for s in data["present"] if str(s) in requested_set
+                    ]
+                elif isinstance(data, dict) and isinstance(data.get("missing"), list):
+                    miss_set = {str(s) for s in data["missing"]}
+                    present = [s for s in requested if s not in miss_set]
+                else:
+                    present = []
+                return url, present
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Upstream segment check failed for %s: %s", url, exc)
+                return url, []
+
+        if len(target_urls) == 1:
+            checked = [_check_one(target_urls[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(target_urls)) as pool:
+                checked = list(pool.map(_check_one, target_urls))
+
+        owners: dict[str, list[str]] = {}
+        for url, present in checked:
+            for sid in present:
+                owners.setdefault(sid, []).append(url)
+                self._record_upstream_hint(sid, url)
+        return owners
+
+    def _download_from_url(
+        self, url: str, segment_id: str
+    ) -> tuple[dict[str, Any], bytes] | None:
         client = self._upstream_client()
         try:
-            r_meta = client.get(f"{self.upstream_url}/v1/segments/{segment_id}/meta")
+            r_meta = client.get(f"{url}/v1/segments/{segment_id}/meta")
             if r_meta.status_code != 200:
+                if r_meta.status_code != 404:
+                    logger.warning(
+                        "Upstream segment meta failed for %s (%s): HTTP %s",
+                        url,
+                        segment_id,
+                        r_meta.status_code,
+                    )
                 return None
             meta = r_meta.json()
-            r_weights = client.get(
-                f"{self.upstream_url}/v1/segments/{segment_id}/weights"
-            )
+            r_weights = client.get(f"{url}/v1/segments/{segment_id}/weights")
             if r_weights.status_code != 200:
+                if r_weights.status_code != 404:
+                    logger.warning(
+                        "Upstream segment weights failed for %s (%s): HTTP %s",
+                        url,
+                        segment_id,
+                        r_weights.status_code,
+                    )
                 return None
-            seg, _ = self.import_segment_bytes(meta, r_weights.content)
-        except (httpx.HTTPError, ValueError, KeyError):
+            return meta, r_weights.content
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning(
+                "Upstream segment fetch failed for %s (%s): %s", url, segment_id, exc
+            )
             return None
+
+    def _download_from_candidates(
+        self, segment_id: str, candidate_urls: Sequence[str]
+    ) -> tuple[str, dict[str, Any], bytes] | None:
+        for url in candidate_urls:
+            downloaded = self._download_from_url(url, segment_id)
+            if downloaded is not None:
+                meta, weights_bytes = downloaded
+                return url, meta, weights_bytes
+        return None
+
+    def _rotate_candidates(self, urls: list[str]) -> list[str]:
+        if len(urls) <= 1:
+            return list(urls)
+        with self._lock:
+            start = self._upstream_rr % len(urls)
+            self._upstream_rr += 1
+        return urls[start:] + urls[:start]
+
+    def _fetch_from_upstream(self, segment_id: str) -> KVSegment | None:
+        if not self.upstream_urls or not _SAFE_SEGMENT_ID.match(segment_id):
+            return None
+        hint = self._get_upstream_hint(segment_id)
+        if hint is not None and hint in self.upstream_urls:
+            downloaded = self._download_from_url(hint, segment_id)
+            if downloaded is not None:
+                meta, weights_bytes = downloaded
+                try:
+                    seg, _ = self.import_segment_bytes(meta, weights_bytes)
+                except (ValueError, KeyError):
+                    return None
+                with self._lock:
+                    self.upstream_fetches += 1
+                return seg
+            self._drop_upstream_hint(segment_id, hint)
+            remaining = [u for u in self.upstream_urls if u != hint]
+        else:
+            remaining = list(self.upstream_urls)
+
+        if not remaining:
+            return None
+        if len(remaining) == 1:
+            res = self._download_from_candidates(segment_id, remaining)
+        else:
+            client = self._upstream_client()
+
+            def _probe_meta(url: str) -> tuple[str, dict[str, Any] | None]:
+                try:
+                    r_meta = client.get(
+                        f"{url}/v1/segments/{segment_id}/meta",
+                        timeout=_UPSTREAM_CHECK_TIMEOUT,
+                    )
+                    if r_meta.status_code == 200:
+                        return url, r_meta.json()
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning(
+                        "Upstream segment meta probe failed for %s (%s): %s",
+                        url,
+                        segment_id,
+                        exc,
+                    )
+                return url, None
+
+            with ThreadPoolExecutor(max_workers=len(remaining)) as pool:
+                probed = list(pool.map(_probe_meta, remaining))
+            res = None
+            for url, meta in probed:
+                if meta is None:
+                    continue
+                try:
+                    r_weights = client.get(f"{url}/v1/segments/{segment_id}/weights")
+                    if r_weights.status_code == 200:
+                        res = (url, meta, r_weights.content)
+                        break
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning(
+                        "Upstream segment weights failed for %s (%s): %s",
+                        url,
+                        segment_id,
+                        exc,
+                    )
+
+        if res is None:
+            return None
+        url, meta, weights_bytes = res
+        try:
+            seg, _ = self.import_segment_bytes(meta, weights_bytes)
+        except (ValueError, KeyError):
+            return None
+        self._record_upstream_hint(segment_id, url)
         with self._lock:
             self.upstream_fetches += 1
         return seg
+
+    def _resolve_segments(
+        self,
+        segment_ids: list[str],
+        *,
+        model_key: str,
+        frame: str = DEFAULT_SEGMENT_FRAME,
+    ) -> dict[str, KVSegment]:
+        resolved: dict[str, KVSegment] = {}
+        local_missing: list[str] = []
+        unique_ids = list(dict.fromkeys(segment_ids))
+
+        for seg_id in unique_ids:
+            with self._lock:
+                seg = self._segments.get(seg_id)
+                if seg is not None:
+                    self._segments.move_to_end(seg_id)
+                    if seg_id in self._disk_entries:
+                        self._disk_entries.move_to_end(seg_id)
+                    self.hits += 1
+                    resolved[seg_id] = seg
+                    continue
+            loaded = self._load_from_disk(seg_id)
+            if loaded is not None:
+                self._insert(loaded)
+                with self._lock:
+                    self.hits += 1
+                resolved[seg_id] = loaded
+                continue
+            if _SAFE_SEGMENT_ID.match(seg_id):
+                local_missing.append(seg_id)
+
+        if local_missing and self.upstream_urls:
+            plan: dict[str, list[str]] = {}
+            hinted_urls: dict[str, str] = {}
+            if len(self.upstream_urls) == 1:
+                only = self.upstream_urls[0]
+                for sid in local_missing:
+                    plan[sid] = [only]
+            else:
+                unhinted: list[str] = []
+                for sid in local_missing:
+                    hint = self._get_upstream_hint(sid)
+                    if hint is not None and hint in self.upstream_urls:
+                        plan[sid] = [hint]
+                        hinted_urls[sid] = hint
+                    else:
+                        unhinted.append(sid)
+                if unhinted:
+                    owners = self._check_upstreams(model_key, unhinted, frame)
+                    for sid, urls in owners.items():
+                        plan[sid] = self._rotate_candidates(urls)
+
+            # Invariant: keep HTTP downloads in worker threads and run MLX
+            # import_segment_bytes on the caller thread so Metal streams stay bound.
+            def _fetch_batch(
+                batch_plan: dict[str, list[str]]
+            ) -> list[tuple[str, tuple[str, dict[str, Any], bytes] | None]]:
+                if not batch_plan:
+                    return []
+                items = list(batch_plan.items())
+                if len(items) == 1:
+                    sid, urls = items[0]
+                    return [(sid, self._download_from_candidates(sid, urls))]
+                workers = min(_MAX_UPSTREAM_FETCH_WORKERS, len(items))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    return list(
+                        pool.map(
+                            lambda item: (
+                                item[0],
+                                self._download_from_candidates(item[0], item[1]),
+                            ),
+                            items,
+                        )
+                    )
+
+            fetched_rows = _fetch_batch(plan)
+            stale_hinted: list[str] = []
+            for sid, res in fetched_rows:
+                if res is None:
+                    if sid in hinted_urls:
+                        self._drop_upstream_hint(sid, hinted_urls[sid])
+                        stale_hinted.append(sid)
+                    continue
+                url, meta, weights_bytes = res
+                try:
+                    seg, _ = self.import_segment_bytes(meta, weights_bytes)
+                except (ValueError, KeyError):
+                    continue
+                self._record_upstream_hint(sid, url)
+                with self._lock:
+                    self.upstream_fetches += 1
+                    self.hits += 1
+                resolved[sid] = seg
+
+            if stale_hinted and len(self.upstream_urls) > 1:
+                owners = self._check_upstreams(model_key, stale_hinted, frame)
+                retry_plan = {
+                    sid: self._rotate_candidates(
+                        [u for u in urls if u != hinted_urls.get(sid)]
+                    )
+                    for sid, urls in owners.items()
+                }
+                retry_plan = {sid: urls for sid, urls in retry_plan.items() if urls}
+                for sid, res in _fetch_batch(retry_plan):
+                    if res is None:
+                        continue
+                    url, meta, weights_bytes = res
+                    try:
+                        seg, _ = self.import_segment_bytes(meta, weights_bytes)
+                    except (ValueError, KeyError):
+                        continue
+                    self._record_upstream_hint(sid, url)
+                    with self._lock:
+                        self.upstream_fetches += 1
+                        self.hits += 1
+                    resolved[sid] = seg
+
+        unresolved_count = sum(1 for sid in unique_ids if sid not in resolved)
+        if unresolved_count:
+            with self._lock:
+                self.misses += unresolved_count
+        return resolved
 
     def _insert(self, seg: KVSegment) -> None:
         with self._lock:
@@ -1799,22 +2134,14 @@ class KVSegmentStore:
         segment_ids: list[str],
         frame: str = DEFAULT_SEGMENT_FRAME,
     ) -> list[str]:
-        """Return IDs from ``segment_ids`` not present locally or on the upstream store."""
+        """Return IDs from ``segment_ids`` not present locally or on any reachable upstream store."""
         local_missing = [
             sid for sid in segment_ids if not self.has_segment(sid, model_key, frame)
         ]
-        if not local_missing or not self.upstream_url:
+        if not local_missing or not self.upstream_urls:
             return local_missing
-        try:
-            resp = self._upstream_client().post(
-                f"{self.upstream_url}/v1/segments/check",
-                json={"model": model_key, "segments": local_missing, "frame": frame},
-            )
-            if resp.status_code == 200:
-                return list(resp.json().get("missing", local_missing))
-        except (httpx.HTTPError, ValueError):
-            pass
-        return local_missing
+        owners = self._check_upstreams(model_key, local_missing, frame)
+        return [sid for sid in local_missing if sid not in owners]
 
     def get(self, segment_id: str) -> KVSegment | None:
         """Fetch a segment by ID from RAM, local SSD, or remote upstream store."""
@@ -1980,9 +2307,15 @@ class KVSegmentStore:
         pending: list[tuple[int, str, str, str, list[int]]] = []
         seen_pending: dict[str, int] = {}
         dup_of: list[tuple[int, int]] = []
-        for idx, (path, content) in enumerate(items):
-            seg_id = _segment_digest(model_key, frame, path, content, active_codec)
-            existing = self.get(seg_id)
+        seg_ids = [
+            _segment_digest(model_key, frame, path, content, active_codec)
+            for path, content in items
+        ]
+        existing_map = self._resolve_segments(
+            seg_ids, model_key=model_key, frame=frame
+        )
+        for idx, ((path, content), seg_id) in enumerate(zip(items, seg_ids, strict=True)):
+            existing = existing_map.get(seg_id)
             if existing is not None:
                 results[idx] = (existing, False)
                 continue
@@ -2115,10 +2448,13 @@ class KVSegmentStore:
         """Stitch segments into a NoPE KV cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
         if not segment_ids:
             raise ValueError("segments must be a non-empty list")
+        resolved = self._resolve_segments(
+            segment_ids, model_key=model_key, frame=frame
+        )
         segments: list[KVSegment] = []
         missing: list[str] = []
         for seg_id in segment_ids:
-            seg = self.get(seg_id)
+            seg = resolved.get(seg_id)
             if seg is None or seg.model_key != model_key or seg.frame != frame:
                 missing.append(seg_id)
             else:

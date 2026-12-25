@@ -2616,3 +2616,194 @@ def test_frame24_chat_direct_legal_mass_prefix_reuse_and_clear_cache(
     assert 0.0 < s1_ans["legal_mass"] <= 1.0
     assert abs(sum(s1_ans["probabilities"].values()) - 1.0) < 1e-6
     assert out2["answers"][0]["legal_mass"] > 0.0
+
+
+def test_multi_upstream_parallel_check_fetch_hints_and_failover(tmp_path, monkeypatch):
+    import sys
+    import threading
+    import httpx
+    import pytest
+    from omlx import cli
+    from omlx.api.decisions import PredicateQuestion
+    from omlx.cache.inkling_rht_codec import CODEC_RHT_LM_K3V2
+    from omlx.cache.inkling_segments import (
+        KVSegmentStore,
+        SegmentMissingError,
+        _parse_upstream_urls,
+    )
+
+    # CLI accepts both comma-separated and repeated --segment-upstream-url flags.
+    captured = []
+    monkeypatch.setattr(cli, "serve_command", lambda args: captured.append(args))
+    for argv in (
+        [
+            "omlx",
+            "serve",
+            "--model-dir",
+            "/tmp/m",
+            "--segment-upstream-url",
+            "http://sp1.test:8010/,http://sp2.test:8010",
+        ],
+        [
+            "omlx",
+            "serve",
+            "--model-dir",
+            "/tmp/m",
+            "--segment-upstream-url",
+            "http://sp1.test:8010",
+            "--segment-upstream-url",
+            "http://sp2.test:8010/",
+        ],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        cli.main()
+    assert len(captured) == 2
+    for parsed in captured:
+        assert _parse_upstream_urls(parsed.segment_upstream_url) == (
+            "http://sp1.test:8010",
+            "http://sp2.test:8010",
+        )
+
+    model = _TinyInklingModel(window=8)
+    tok = _TinyInklingTokenizer()
+    sp1 = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=tmp_path / "sp1",
+        codec=CODEC_RHT_LM_K3V2,
+    )
+    sp2 = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=tmp_path / "sp2",
+        codec=CODEC_RHT_LM_K3V2,
+    )
+
+    seg_a, _ = sp1.build_segment(model, tok, "tiny-model", "a.py", "A = 111\n")
+    seg_b, _ = sp2.build_segment(model, tok, "tiny-model", "b.py", "B = 222\n")
+    seg_s1, _ = sp1.build_segment(model, tok, "tiny-model", "s1.py", "S1 = 333\n")
+    sp2.build_segment(model, tok, "tiny-model", "s1.py", "S1 = 333\n")
+    seg_s2, _ = sp1.build_segment(model, tok, "tiny-model", "s2.py", "S2 = 444\n")
+    sp2.build_segment(model, tok, "tiny-model", "s2.py", "S2 = 444\n")
+
+    stores_by_host = {"sp1.test": sp1, "sp2.test": sp2}
+    down_hosts: set[str] = set()
+    log_lock = threading.Lock()
+    calls: list[tuple[str, str]] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        with log_lock:
+            calls.append((host, path))
+        if host in down_hosts:
+            raise httpx.ConnectError(f"{host} unreachable")
+        up = stores_by_host[host]
+        if path == "/v1/segments/check":
+            body = json.loads(request.content)
+            miss = up.missing_segments(
+                body["model"], body["segments"], body.get("frame", "file_v1")
+            )
+            miss_set = set(miss)
+            present = [s for s in body["segments"] if s not in miss_set]
+            return httpx.Response(200, json={"present": present, "missing": miss})
+        if path.endswith("/meta"):
+            sid = path.split("/")[-2]
+            m = up.get_segment_meta(sid)
+            return httpx.Response(200, json=m) if m else httpx.Response(404)
+        if path.endswith("/weights"):
+            sid = path.split("/")[-2]
+            exp = up.export_segment_bytes(sid)
+            return httpx.Response(200, content=exp[1]) if exp else httpx.Response(404)
+        return httpx.Response(404)
+
+    # 1. Cold multi-upstream mount resolves across both Sparks in parallel,
+    # and raises SegmentMissingError only for IDs absent from all upstreams.
+    cold = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=tmp_path / "cold",
+        codec=CODEC_RHT_LM_K3V2,
+        upstream_url="http://sp1.test:8010, http://sp2.test:8010/",
+    )
+    assert cold.upstream_urls == ("http://sp1.test:8010", "http://sp2.test:8010")
+    assert cold.upstream_url == "http://sp1.test:8010,http://sp2.test:8010"
+    cold._http = httpx.Client(transport=httpx.MockTransport(_mock_transport))
+
+    with pytest.raises(SegmentMissingError) as exc_info:
+        cold.assemble_cache(
+            model,
+            tok,
+            "tiny-model",
+            [seg_a.segment_id, seg_b.segment_id, "absent_id"],
+        )
+    assert exc_info.value.missing == ["absent_id"]
+    assert cold.has_segment(seg_a.segment_id, "tiny-model")
+    assert cold.has_segment(seg_b.segment_id, "tiny-model")
+    assert cold.stats()["upstream_fetches"] == 2
+    assert not any("absent_id" in p for _, p in calls)
+    assert {h for h, p in calls if p == "/v1/segments/check"} == {
+        "sp1.test",
+        "sp2.test",
+    }
+
+    # 2. Shared segments round-robin across both Sparks, and hints from
+    # missing_segments skip redundant /v1/segments/check on mount.
+    calls.clear()
+    rr_store = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=tmp_path / "rr",
+        codec=CODEC_RHT_LM_K3V2,
+        upstream_url=["http://sp1.test:8010", "http://sp2.test:8010"],
+    )
+    rr_store._http = httpx.Client(transport=httpx.MockTransport(_mock_transport))
+    out_rr = rr_store.decide_segments(
+        model,
+        tok,
+        "tiny-model",
+        [seg_s1.segment_id, seg_s2.segment_id],
+        [PredicateQuestion(type="predicate", name="ok", instructions="S1 and S2 set?")],
+    )
+    assert out_rr["cached_tokens"] > 0
+    weight_hosts = {h for h, p in calls if p.endswith("/weights")}
+    assert weight_hosts == {"sp1.test", "sp2.test"}
+
+    # Warm hints via missing_segments -> mount skips /v1/segments/check.
+    calls.clear()
+    hinted = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=tmp_path / "hinted",
+        codec=CODEC_RHT_LM_K3V2,
+        upstream_url="http://sp1.test:8010,http://sp2.test:8010",
+    )
+    hinted._http = httpx.Client(transport=httpx.MockTransport(_mock_transport))
+    assert hinted.missing_segments(
+        "tiny-model", [seg_a.segment_id, seg_b.segment_id, "missing_x"]
+    ) == ["missing_x"]
+    calls.clear()
+    hinted.assemble_cache(model, tok, "tiny-model", [seg_a.segment_id, seg_b.segment_id])
+    assert not any(p == "/v1/segments/check" for _, p in calls)
+    assert hinted.stats()["upstream_fetches"] == 2
+
+    # 3. Unreachable Spark is ignored/logged; reachable Spark still serves,
+    # and stale hints fail over cleanly to the healthy Spark.
+    failover = KVSegmentStore(
+        max_bytes=16 * 1024 * 1024,
+        disk_dir=tmp_path / "failover",
+        codec=CODEC_RHT_LM_K3V2,
+        upstream_url="http://sp1.test:8010,http://sp2.test:8010",
+    )
+    failover._http = httpx.Client(transport=httpx.MockTransport(_mock_transport))
+    # Seed a hint pointing seg_s1 -> sp2.test, then take sp2.test offline!
+    failover._record_upstream_hint(seg_s1.segment_id, "http://sp2.test:8010")
+    down_hosts.add("sp2.test")
+    assert failover.missing_segments(
+        "tiny-model", [seg_a.segment_id, seg_b.segment_id]
+    ) == [seg_b.segment_id]
+    out_fo = failover.decide_segments(
+        model,
+        tok,
+        "tiny-model",
+        [seg_a.segment_id, seg_s1.segment_id],
+        [PredicateQuestion(type="predicate", name="ok", instructions="A and S1 set?")],
+    )
+    assert out_fo["cached_tokens"] > 0
+    assert failover.has_segment(seg_s1.segment_id, "tiny-model")
+    assert failover._get_upstream_hint(seg_s1.segment_id) == "http://sp1.test:8010"

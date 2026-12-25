@@ -4930,6 +4930,7 @@ async def segment_store_stats(_: bool = Depends(verify_inference_api_key)):
     return {
         **store.stats(),
         "upstream_url": store.upstream_url,
+        "upstream_urls": list(store.upstream_urls),
     }
 
 
