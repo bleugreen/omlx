@@ -367,8 +367,8 @@ class Attention(nn.Module):
             scale=self.scale,
             mask=mask,
             sliding_window=self.sliding_window,
-            gate=gate_buf,
-            gate_offset=gate_off,
+            gate=gate_buf if gate_buf is not None else gate,
+            gate_offset=gate_off if gate_buf is not None else 0,
         )
         if output.ndim == 4:
             output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
