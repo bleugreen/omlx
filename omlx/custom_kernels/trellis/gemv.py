@@ -484,7 +484,7 @@ class DenseDecode:
                 f"dividing K (512 and up when it can), got [{n}, {k}] rot {rot_in}"
             )
         self.code, self.n, self.k, self.rot_in = code, n, k, rot_in
-        self.kr = k if k % 512 else 512
+        self.kr = k if k % 512 else min(2048 if k >= 8192 else 1024, rot_in)
         self.nsplit = nsplit_for(n, k, self.kr)
         self.words, self.rs = words, rs
         self.signs = mx.concatenate([isign, osign])
