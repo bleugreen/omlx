@@ -42,7 +42,7 @@ ROTATE = r"""
                     u[2 * r2 + 1] += (((sbits >> (2 * r2 + 1)) & 1u) ^ nb) ? -v1 : v1;
                 }
             }
-            if (tid == 0) xsum_t[mt] += float(KR) * u[0];
+            if (tid == 0) xsum_t[mt] = float(KR) * u[0];
             #pragma unroll
             for (int h = 1; h < PPT; h <<= 1) {
                 #pragma unroll
@@ -136,7 +136,7 @@ ROTATE_SMALL = r"""
         if (tid == 0) {
             float t = 0.0f;
             for (int q = 0; q < T / 32; ++q) t += xs[q];
-            xsum_t[mt] += t;
+            xsum_t[mt] = t;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -182,7 +182,7 @@ REDUCE_QUADS = r"""
                 r1 += simd_shuffle_xor(r1, 4);
                 r1 += simd_shuffle_xor(r1, 2);
                 r1 += simd_shuffle_xor(r1, 1);
-                if ((lane & 7u) == 0u) zp[ZROW * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] += r1;
+                if ((lane & 7u) == 0u) zp[ZROW * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] = r1;
                 a4[ACC] = 0.0f; a4[ACC + 1] = 0.0f; a4[ACC + 2] = 0.0f; a4[ACC + 3] = 0.0f;
 """
 
@@ -294,11 +294,8 @@ SOURCE = r"""
     const int R = blk * TR + tr;
     const device uint4* wrow = (const device uint4*)w + size_t(R) * (K / 16) * W4 + lane;
 
-    for (int i = int(tid); i < MT * ROWS; i += T) zp[i] = 0.0f;
-    if (tid < uint(MT)) xsum_t[tid] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     for (int bk = b_begin; bk < b_end; ++bk) {
+        const bool first_k = bk == b_begin;
         const int k0 = bk * KR;
         const int rbase = (k0 / ROT) * ROT;
         const int kh = (k0 - rbase) / KR;
@@ -405,10 +402,28 @@ def passes(rows: int) -> int:
 def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
     key = (code, rows, parts, small)
     if key not in _KERNELS:
-        main = MAIN_1 if rows == 1 else MAIN_M
+        zrow = "0" if rows == 1 else "mt"
+        main = replace_once(
+            MAIN_1 if rows == 1 else MAIN_M,
+            f"if ((lane & 7u) == 0u) zp[{zrow} * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u)] = r1;",
+            f"if ((lane & 7u) == 0u) {{ const int zi = {zrow} * ROWS + tr * 16 + 4 * g + int((lane >> 3) & 3u); zp[zi] = first_k ? r1 : zp[zi] + r1; }}",
+        )
+        rot = (
+            replace_once(
+                ROTATE_SMALL,
+                "xsum_t[mt] = t;",
+                "xsum_t[mt] = first_k ? t : xsum_t[mt] + t;",
+            )
+            if small
+            else replace_once(
+                ROTATE,
+                "if (tid == 0) xsum_t[mt] = float(KR) * u[0];",
+                "if (tid == 0) { const float xs0 = float(KR) * u[0]; xsum_t[mt] = first_k ? xs0 : xsum_t[mt] + xs0; }",
+            )
+        )
         source = (
             SOURCE.replace("PREFETCH", PREFETCH)
-            .replace("ROTATE", ROTATE_SMALL if small else ROTATE)
+            .replace("ROTATE", rot)
             .replace("MAIN", main)
             .replace("CENTRE", codes.centre_literal(code))
         )
