@@ -77,6 +77,8 @@ _KIVI2_BITS = 2
 _KIVI2_GROUP_SIZE = 64
 _KIVI2_SINK_TOKENS = 16
 DEFAULT_MAX_TOKENS = 32768
+_INTERIM_REPLY = b"HTTP/1.1 100 Continue\r\n\r\n"
+_RESET_WAIT_SECONDS = 0.1
 _SAFE_SEGMENT_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 _LM_2_VALS = (-1.510418, -0.452780, 0.452780, 1.510418)
@@ -1014,13 +1016,20 @@ def make_handler(packer: CudaSegmentPacker):
 
         def _client_gone(self) -> bool:
             try:
-                return not self.connection.recv(
-                    1, socket.MSG_PEEK | socket.MSG_DONTWAIT
-                )
+                if self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                    return False
+                if self.request_version != "HTTP/1.1":
+                    return False
+                # EOF can also come from a client that only finished sending. A closed
+                # one answers the first write with a reset, which fails the second.
+                self.connection.sendall(_INTERIM_REPLY)
+                time.sleep(_RESET_WAIT_SECONDS)
+                self.connection.sendall(_INTERIM_REPLY)
             except BlockingIOError:
                 return False
             except ConnectionError:
                 return True
+            return False
 
         def _drop_connection(self, exc: ClientGoneError) -> None:
             logger.info("Client left before its pack started: %s", exc)
@@ -1234,6 +1243,8 @@ def main() -> None:
         help="MLX memory guideline in GiB, not a hard cap (0 = MLX default)",
     )
     args = parser.parse_args()
+    if min(args.max_tokens, args.cache_limit_gb, args.memory_limit_gb) < 0:
+        parser.error("limits must not be negative")
     signal.signal(signal.SIGTERM, _exit_on_signal)
 
     logging.basicConfig(

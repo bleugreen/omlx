@@ -208,9 +208,10 @@ def test_failed_pack_releases_its_kv(packer, monkeypatch, files):
     assert [r["built"] for r in packer.pack_batch(items)] == [True] * files
 
 
+@pytest.mark.parametrize("half_closed", [False, True])
 @pytest.mark.parametrize("route", ["/v1/segments", "/v1/segments/batch"])
-def test_client_that_left_while_waiting_is_not_packed(
-    packer, server, monkeypatch, route
+def test_only_a_client_that_left_while_waiting_is_not_packed(
+    packer, server, monkeypatch, route, half_closed
 ):
     items = [{"path": f"{i}.py", "content": _text(50, i)} for i in range(2)]
     body = json.dumps({**items[0], "items": items}).encode()
@@ -229,16 +230,25 @@ def test_client_that_left_while_waiting_is_not_packed(
     monkeypatch.setattr(packer, "_encode", signal_encode)
     monkeypatch.setattr(server, "finish_request", record_request)
     head = f"POST {route} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
-    with packer._gpu_lock:
-        with socket.create_connection(server.server_address) as client:
+    with socket.create_connection(server.server_address, timeout=30) as client:
+        with packer._gpu_lock:
             client.sendall(head.encode() + body)
             assert received.wait(30)
-        # The request is read, so only the client's close makes this readable.
-        assert select.select(accepted, [], [], 30)[0]
+            if half_closed:
+                client.shutdown(socket.SHUT_WR)
+            else:
+                client.close()
+            # The request is read, so only the client's EOF makes this readable.
+            assert select.select(accepted, [], [], 30)[0]
+        if half_closed:
+            reply = http.client.HTTPResponse(client)
+            reply.begin()
+            assert reply.status == 200
+            assert json.loads(reply.read())
     server.shutdown()
     server.server_close()
-    assert packer.stats()["packed_count"] == 0
-    assert list(packer.store_dir.iterdir()) == []
+    packed = (2 if route.endswith("batch") else 1) if half_closed else 0
+    assert packer.stats()["packed_count"] == packed
 
 
 @pytest.mark.parametrize(
@@ -277,6 +287,18 @@ def test_cli_limits_are_applied_before_the_model_loads(
     finally:
         signal.signal(signal.SIGTERM, previous)
     assert loads == [(max_tokens, [cache_limit], memory_limits)]
+
+
+@pytest.mark.parametrize(
+    "flag", ["--max-tokens=-1", "--cache-limit-gb=-1", "--memory-limit-gb=-1"]
+)
+def test_cli_refuses_negative_limits(monkeypatch, capsys, flag):
+    argv = ["packer", "--model-dir=m", "--store-dir=s", flag]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as stopped:
+        css.main()
+    assert stopped.value.code == 2
+    assert "limits must not be negative" in capsys.readouterr().err
 
 
 _STUCK_SERVER = """
