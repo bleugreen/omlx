@@ -224,7 +224,7 @@ def _build_wheel(
 def _smoke_test(
     wheel: Path, version: str, targets: list[Path], extras: list[Path]
 ) -> None:
-    with tempfile.TemporaryDirectory(prefix="omlx-wheel-smoke-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="omlx-wheel-smoke-") as temp:
         root = Path(temp)
         venv = root / "venv"
         python = venv / "bin/python"
