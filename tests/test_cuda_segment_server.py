@@ -79,7 +79,13 @@ def model_dir(tmp_path_factory):
 
 @pytest.fixture
 def packer(model_dir, tmp_path):
-    return css.CudaSegmentPacker(model_dir, store_dir=tmp_path / "store", chunk_size=128)
+    packer = css.CudaSegmentPacker(
+        model_dir, store_dir=tmp_path / "store", chunk_size=128
+    )
+    # The stage takes fused attention, which batches need, by itself only on CUDA.
+    for layer in packer.stage.layers:
+        layer.attention.fused = True
+    return packer
 
 
 @pytest.fixture
@@ -214,11 +220,10 @@ def test_client_that_left_while_waiting_is_not_packed(
         return encode(path, content)
 
     monkeypatch.setattr(packer, "_encode", signal_encode)
-    with packer._gpu_lock:
-        with socket.create_connection(server.server_address) as client:
-            head = f"POST {route} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
-            client.sendall(head.encode() + body)
-            assert received.wait(30)
+    head = f"POST {route} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
+    with packer._gpu_lock, socket.create_connection(server.server_address) as client:
+        client.sendall(head.encode() + body)
+        assert received.wait(30)
     server.shutdown()
     server.server_close()
     assert packer.stats()["packed_count"] == 0
@@ -242,12 +247,12 @@ def test_cli_limits_are_applied_before_the_model_loads(
 ):
     cache_calls, memory_calls, loads = [], [], []
 
-    class Loaded(Exception):
+    class LoadedError(Exception):
         pass
 
     def load(*_args, **kwargs):
         loads.append((kwargs["max_tokens"], list(cache_calls), list(memory_calls)))
-        raise Loaded
+        raise LoadedError
 
     monkeypatch.setattr(css.mx, "set_cache_limit", cache_calls.append)
     monkeypatch.setattr(css.mx, "set_memory_limit", memory_calls.append)
@@ -256,7 +261,7 @@ def test_cli_limits_are_applied_before_the_model_loads(
     monkeypatch.setattr(sys, "argv", argv)
     previous = signal.getsignal(signal.SIGTERM)
     try:
-        with pytest.raises(Loaded):
+        with pytest.raises(LoadedError):
             css.main()
     finally:
         signal.signal(signal.SIGTERM, previous)
