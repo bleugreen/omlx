@@ -90,17 +90,20 @@ def _check_divergence(base: str, target: str) -> None:
         "--name-only",
         "-z",
         "--no-renames",
+        "--no-relative",
         "--ignore-submodules=none",
         base,
         target,
         "--",
-        ":(top)omlx",
-        ":(top)apps/omlx-web",
     )
     unsupported = [
-        os.fsdecode(path)
-        for path in changed.split(b"\0")
-        if path and not _is_overlay(os.fsdecode(path))
+        path
+        for path in os.fsdecode(changed).split("\0")
+        if (
+            path in {"omlx", "apps/omlx-web"}
+            or path.startswith(("omlx/", "apps/omlx-web/"))
+        )
+        and not _is_overlay(path)
     ]
     if unsupported:
         paths = "\n".join(f"  {path!r}" for path in unsupported)

@@ -68,7 +68,7 @@ def release(tmp_path):
     return repo, wheel, digest, _git(repo, "rev-parse", "HEAD")
 
 
-def _build(release, *args, env=None):
+def _build(release, *args, env=None, cwd=None):
     repo, wheel, digest, _ = release
     return subprocess.run(
         [
@@ -83,7 +83,7 @@ def _build(release, *args, env=None):
             digest,
             *args,
         ],
-        cwd=repo,
+        cwd=cwd or repo,
         env=env,
         capture_output=True,
         text=True,
@@ -175,7 +175,12 @@ def test_refuses_native_and_web_divergence(release):
         path.write_text("fork")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "Change files not covered by the overlay")
-    proc = _build(release)
+    _git(repo, "config", "diff.relative", "true")
+    proc = _build(
+        release,
+        cwd=repo / "omlx/nested",
+        env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"},
+    )
     assert proc.returncode == 1
     assert proc.stderr == (
         "error: Full native/web wheel build required for changed paths:\n"
