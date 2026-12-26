@@ -695,9 +695,11 @@ class CudaSegmentPacker:
                     dt,
                 )
             finally:
-                # A propagating traceback still references both containers.
+                # A propagating traceback still references both containers, and
+                # unfinished GPU work returns its buffers only when it ends.
                 job.clear()
                 arrays.clear()
+                mx.synchronize()
                 mx.clear_cache()
 
         target = push_url or self.push_url
@@ -946,9 +948,11 @@ class CudaSegmentPacker:
                             to_push.append((meta, wpath, orig_indices))
                         arrays.clear()
                 finally:
-                    # A propagating traceback still references both containers.
+                    # A propagating traceback still references both containers, and
+                    # unfinished GPU work returns its buffers only when it ends.
                     job.clear()
                     arrays.clear()
+                    mx.synchronize()
                     mx.clear_cache()
 
             for meta, wpath, orig_indices in to_push:

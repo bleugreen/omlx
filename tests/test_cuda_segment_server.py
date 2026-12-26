@@ -3,6 +3,7 @@
 
 import http.client
 import json
+import select
 import signal
 import socket
 import subprocess
@@ -219,11 +220,21 @@ def test_client_that_left_while_waiting_is_not_packed(
         received.set()
         return encode(path, content)
 
+    finish_request, accepted = server.finish_request, []
+
+    def record_request(request, address):
+        accepted.append(request)
+        finish_request(request, address)
+
     monkeypatch.setattr(packer, "_encode", signal_encode)
+    monkeypatch.setattr(server, "finish_request", record_request)
     head = f"POST {route} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
-    with packer._gpu_lock, socket.create_connection(server.server_address) as client:
-        client.sendall(head.encode() + body)
-        assert received.wait(30)
+    with packer._gpu_lock:
+        with socket.create_connection(server.server_address) as client:
+            client.sendall(head.encode() + body)
+            assert received.wait(30)
+        # The request is read, so only the client's close makes this readable.
+        assert select.select(accepted, [], [], 30)[0]
     server.shutdown()
     server.server_close()
     assert packer.stats()["packed_count"] == 0
