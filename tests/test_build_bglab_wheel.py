@@ -23,7 +23,9 @@ _ASSETS = {
     "omlx_web/__init__.py": b"",
     "omlx/calibration.json": b"{}",
 }
-_METADATA = b"Metadata-Version: 2.4\r\nName: omlx\r\nVersion: 0.8.9\r\n\r\nVersion: 0.8.9\r\n"
+_METADATA = (
+    b"Metadata-Version: 2.4\r\nName: omlx\r\nVersion: 0.8.9\r\n\r\nVersion: 0.8.9\r\n"
+)
 
 
 def _git(repo, *args):
@@ -70,8 +72,16 @@ def _build(release, *args, env=None):
     repo, wheel, digest, _ = release
     return subprocess.run(
         [
-            sys.executable, str(_SCRIPT), "--json", "--base-ref", "v0.8.9",
-            "--base-wheel", str(wheel), "--base-sha256", digest, *args,
+            sys.executable,
+            str(_SCRIPT),
+            "--json",
+            "--base-ref",
+            "v0.8.9",
+            "--base-wheel",
+            str(wheel),
+            "--base-sha256",
+            digest,
+            *args,
         ],
         cwd=repo,
         env=env,
@@ -90,7 +100,9 @@ def test_build_uses_git_snapshot_and_writes_reproducible_wheel(release):
     env = {**os.environ, "SOURCE_DATE_EPOCH": "1704067200"}
     results = []
     for tz in ("UTC0", "PST8"):
-        proc = _build(release, "--commit", commit, "--output-dir", tz, env={**env, "TZ": tz})
+        proc = _build(
+            release, "--commit", commit, "--output-dir", tz, env={**env, "TZ": tz}
+        )
         assert proc.returncode == 0, proc.stderr
         results.append(json.loads(proc.stdout))
 
@@ -111,20 +123,28 @@ def test_build_uses_git_snapshot_and_writes_reproducible_wheel(release):
         "omlx/_version.py": b'__version__ = "0.8.9"\n',
         "omlx/changed.py": b"fork = True\n",
         "omlx/nested/added.py": b"fork = True\n",
-        dist + "METADATA": _METADATA.replace(b"Version: 0.8.9", f"Version: {version}".encode(), 1),
+        dist
+        + "METADATA": _METADATA.replace(
+            b"Version: 0.8.9", f"Version: {version}".encode(), 1
+        ),
         dist + "WHEEL": b"Wheel-Version: 1.0\n",
     }
     record = dist + "RECORD"
     with ZipFile(wheel) as archive:
         assert archive.namelist() == sorted([*expected, record])
-        assert {member.date_time for member in archive.infolist()} == {(2024, 1, 1, 0, 0, 0)}
+        assert {member.date_time for member in archive.infolist()} == {
+            (2024, 1, 1, 0, 0, 0)
+        }
         assert {path: archive.read(path) for path in expected} == expected
         rows = list(csv.reader(io.StringIO(archive.read(record).decode())))
         assert [row[0] for row in rows] == archive.namelist()
         assert dict((path, (digest, size)) for path, digest, size in rows) == {
             **{
                 path: (
-                    "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("="),
+                    "sha256="
+                    + base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                    .decode()
+                    .rstrip("="),
                     str(len(data)),
                 )
                 for path, data in expected.items()
