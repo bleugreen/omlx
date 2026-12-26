@@ -18,7 +18,7 @@ on Apple Silicon oMLX servers:
 
 Example (inside ``jundot/omlx-cuda-helper:latest``):
 
-    docker run -d --name kv-packer --gpus all --restart unless-stopped \\
+    docker run -d --init --name kv-packer --gpus all --restart unless-stopped \\
       -p 8010:8010 \\
       -v /home/dev/models:/models:ro \\
       -v /home/dev/kv_segments:/store \\
@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
@@ -43,6 +44,8 @@ import logging
 import os
 from pathlib import Path
 import re
+import signal
+import socket
 import threading
 import time
 from typing import Any
@@ -73,6 +76,7 @@ _QUANT_GROUP_SIZE = 64
 _KIVI2_BITS = 2
 _KIVI2_GROUP_SIZE = 64
 _KIVI2_SINK_TOKENS = 16
+DEFAULT_MAX_TOKENS = 32768
 _SAFE_SEGMENT_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 _LM_2_VALS = (-1.510418, -0.452780, 0.452780, 1.510418)
@@ -91,6 +95,14 @@ _LM_MAP = {
     3: mx.array(_LM_3_VALS, dtype=mx.float32),
 }
 _SIGN_CACHE: dict[int, mx.array] = {}
+
+
+class SegmentTooLargeError(ValueError):
+    """A segment has more tokens than the server packs."""
+
+
+class ClientGoneError(Exception):
+    """The client closed its connection before its pack started."""
 
 
 def _sign_f32(dim: int) -> mx.array:
@@ -236,6 +248,7 @@ class CudaSegmentPacker:
         default_codec: str = CODEC_RHT_LM_K3V2,
         chunk_size: int = 2048,
         push_url: str | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ):
         if default_codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported default codec: {default_codec!r}")
@@ -248,6 +261,7 @@ class CudaSegmentPacker:
         self.default_codec = default_codec
         self.chunk_size = max(128, int(chunk_size))
         self.push_url = push_url.rstrip("/") if push_url else None
+        self.max_tokens = max_tokens
 
         self._gpu_lock = threading.Lock()
         self._disk_lock = threading.Lock()
@@ -391,6 +405,7 @@ class CudaSegmentPacker:
             for j, cache in enumerate(job):
                 h = self.stage.layers[j](h, cache, self.stage.frequencies)
             mx.eval(h, [a for c in job for a in c.arrays()])
+            mx.clear_cache()
 
     def _prefill_glimmer_batched(self, job: list, token_rows: list[list[int]]) -> None:
         batch = len(token_rows)
@@ -405,6 +420,7 @@ class CudaSegmentPacker:
             for j, cache in enumerate(job):
                 h = self.stage.layers[j](h, cache, self.stage.frequencies)
             mx.eval(h, [a for c in job for a in c.arrays()])
+            mx.clear_cache()
 
     def _prefill_inkling(
         self, job: list, token_ids: list[int], entered: dict[int, mx.array]
@@ -417,6 +433,7 @@ class CudaSegmentPacker:
             h = self.stage._embed(chunk_ids)[None]
             h, _, _ = self.stage._forward(job, h, cur_entered, None)
             mx.eval(h, [a for c in job for a in c.arrays()])
+            mx.clear_cache()
         return cur_entered
 
     def _ensure_sink_locked(self) -> tuple[int, list, dict[int, mx.array]]:
@@ -549,6 +566,54 @@ class CudaSegmentPacker:
             logger.warning("Push to %s failed for %s: %s", target_url, meta["segment_id"], exc)
         return False
 
+    def _encode(self, path: str, content: str) -> list[int]:
+        fids = list(
+            self.tokenizer.encode(frame_text(path, content), add_special_tokens=False).ids
+        )
+        if not fids:
+            raise ValueError("segment content produced zero tokens")
+        if 0 < self.max_tokens < len(fids):
+            raise SegmentTooLargeError(
+                f"segment {path!r} has {len(fids)} tokens, "
+                f"more than the limit of {self.max_tokens}"
+            )
+        return fids
+
+    def _pack_row(
+        self,
+        job: list,
+        row: int,
+        sink_len: int,
+        fids: list[int],
+        codec: str,
+        arrays: dict[str, mx.array],
+    ) -> tuple[dict[str, int], dict[str, int], int]:
+        """Pack one batch row of ``job`` into ``arrays``, one evaluated layer at a time."""
+        tail_window = min(len(fids), self.window_size)
+        arrays["tail_ids"] = mx.array(np.asarray(fids[-tail_window:], dtype=np.int32))
+        rows = slice(row, row + 1)
+        span = slice(sink_len, sink_len + len(fids))
+        k_parts: dict[str, int] = {}
+        v_parts: dict[str, int] = {}
+        kv_bytes = 0
+        for idx in self.global_indices:
+            c = job[idx]
+            k = mx.contiguous(c.keys[rows, :, span, :])
+            v = mx.contiguous(c.values[rows, :, span, :])
+            qk, qv = _pack_kv(k, v, codec)
+            mx.eval(qk, qv)
+            for p, arr in enumerate(qk):
+                arrays[f"k.{idx}.{p}"] = arr
+                kv_bytes += arr.nbytes
+            for p, arr in enumerate(qv):
+                arrays[f"v.{idx}.{p}"] = arr
+                kv_bytes += arr.nbytes
+            k_parts[str(idx)] = len(qk)
+            v_parts[str(idx)] = len(qv)
+        mx.eval(arrays["tail_ids"])
+        mx.synchronize()
+        return k_parts, v_parts, kv_bytes
+
     def pack_segment(
         self,
         path: str,
@@ -558,6 +623,7 @@ class CudaSegmentPacker:
         frame: str = DEFAULT_SEGMENT_FRAME,
         codec: str | None = None,
         push_url: str | None = None,
+        client_gone: Callable[[], bool] = lambda: False,
     ) -> dict[str, Any]:
         active_codec = self.default_codec if not codec else str(codec)
         if active_codec not in _SUPPORTED_CODECS:
@@ -583,11 +649,7 @@ class CudaSegmentPacker:
             except (OSError, ValueError, KeyError):
                 pass
 
-        fids = list(
-            self.tokenizer.encode(frame_text(path, content), add_special_tokens=False).ids
-        )
-        if not fids:
-            raise ValueError("segment content produced zero tokens")
+        fids = self._encode(path, content)
 
         with self._gpu_lock:
             # Double-check after acquiring lock in case another request just packed it.
@@ -602,81 +664,41 @@ class CudaSegmentPacker:
                     "frame": meta["frame"],
                 }
 
-            t0 = time.perf_counter()
-            sink_len, sink_job, sink_entered = self._ensure_sink_locked()
-            job = self._clone_job(sink_job)
-            if self.family == "muse_glimmer":
-                self._prefill_glimmer(job, fids)
-            else:
-                self._prefill_inkling(job, fids, sink_entered)
+            if client_gone():
+                raise ClientGoneError(seg_id)
 
-            tail_window = min(len(fids), self.window_size)
-            arrays: dict[str, mx.array] = {
-                "tail_ids": mx.array(np.asarray(fids[-tail_window:], dtype=np.int32))
-            }
-            k_parts: dict[str, int] = {}
-            v_parts: dict[str, int] = {}
-            kv_bytes = 0
-            for idx in self.global_indices:
-                c = job[idx]
-                k = mx.contiguous(c.keys[:, :, sink_len : sink_len + len(fids), :])
-                v = mx.contiguous(c.values[:, :, sink_len : sink_len + len(fids), :])
-                qk, qv = _pack_kv(k, v, active_codec)
-                for p, arr in enumerate(qk):
-                    arrays[f"k.{idx}.{p}"] = arr
-                    kv_bytes += arr.nbytes
-                for p, arr in enumerate(qv):
-                    arrays[f"v.{idx}.{p}"] = arr
-                    kv_bytes += arr.nbytes
-                k_parts[str(idx)] = len(qk)
-                v_parts[str(idx)] = len(qv)
-            mx.eval(list(arrays.values()))
-            mx.synchronize()
-            dt = time.perf_counter() - t0
-
-            meta = {
-                "segment_id": seg_id,
-                "model_key": mkey,
-                "frame": frame,
-                "path": path,
-                "tokens": len(fids),
-                "kv_bytes": kv_bytes,
-                "codec": active_codec,
-                "codec_version": _CODEC_VERSIONS[active_codec],
-                "kv_indices": list(self.global_indices),
-                "quant_parts": next(iter(k_parts.values())),
-                "k_parts": k_parts,
-                "v_parts": v_parts,
-            }
-
-            tmp_weights = weights_path.with_name(f".{seg_id}.tmp.safetensors")
-            tmp_meta = meta_path.with_suffix(".json.tmp")
-            mx.save_safetensors(str(tmp_weights), arrays)
-            tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
-            entry_bytes = tmp_weights.stat().st_size + tmp_meta.stat().st_size
-
-            with self._disk_lock:
-                old = self._disk_entries.pop(seg_id, 0)
-                if old:
-                    self.disk_bytes -= old
-                to_unlink = self._evict_disk_locked(entry_bytes, protected=seg_id)
-            for w_path, m_path in to_unlink:
-                w_path.unlink(missing_ok=True)
-                m_path.unlink(missing_ok=True)
-
-            os.replace(tmp_weights, weights_path)
-            os.replace(tmp_meta, meta_path)
-            with self._disk_lock:
-                prev = self._disk_entries.pop(seg_id, 0)
-                if prev:
-                    self.disk_bytes -= prev
-                self._disk_entries[seg_id] = entry_bytes
-                self.disk_bytes += entry_bytes
-                self.packed_count += 1
-                self.total_packed_tokens += len(fids)
-                self.total_pack_seconds += dt
-            del job, arrays
-            mx.clear_cache()
+            job: list = []
+            arrays: dict[str, mx.array] = {}
+            try:
+                t0 = time.perf_counter()
+                sink_len, sink_job, sink_entered = self._ensure_sink_locked()
+                job = self._clone_job(sink_job)
+                if self.family == "muse_glimmer":
+                    self._prefill_glimmer(job, fids)
+                else:
+                    self._prefill_inkling(job, fids, sink_entered)
+                k_parts, v_parts, kv_bytes = self._pack_row(
+                    job, 0, sink_len, fids, active_codec, arrays
+                )
+                dt = time.perf_counter() - t0
+                meta, weights_path = self._persist_packed_segment(
+                    seg_id,
+                    mkey,
+                    frame,
+                    path,
+                    fids,
+                    active_codec,
+                    arrays,
+                    k_parts,
+                    v_parts,
+                    kv_bytes,
+                    dt,
+                )
+            finally:
+                # A propagating traceback still references both containers.
+                job.clear()
+                arrays.clear()
+                mx.clear_cache()
 
         target = push_url or self.push_url
         pushed = self._push_to_downstream(target, meta, weights_path) if target else False
@@ -759,6 +781,7 @@ class CudaSegmentPacker:
         push_url: str | None = None,
         max_batch: int = 16,
         token_budget: int = 6144,
+        client_gone: Callable[[], bool] = lambda: False,
     ) -> list[dict[str, Any]]:
         """Pack multiple files using length-bucketed batched prefill on CUDA."""
         active_codec = self.default_codec if not codec else str(codec)
@@ -793,13 +816,7 @@ class CudaSegmentPacker:
             if seg_id in pending_by_id:
                 pending[pending_by_id[seg_id]][3].append(idx)
                 continue
-            fids = list(
-                self.tokenizer.encode(
-                    frame_text(path, content), add_special_tokens=False
-                ).ids
-            )
-            if not fids:
-                raise ValueError("segment content produced zero tokens")
+            fids = self._encode(path, content)
             pending_by_id[seg_id] = len(pending)
             pending.append((seg_id, path, fids, [idx]))
 
@@ -817,6 +834,7 @@ class CudaSegmentPacker:
                     frame=frame,
                     codec=active_codec,
                     push_url=push_url,
+                    client_gone=client_gone,
                 )
                 for oi in orig_indices:
                     results[oi] = dict(res) if oi == first_i else {**res, "built": False}
@@ -855,7 +873,6 @@ class CudaSegmentPacker:
             buckets.append(cur)
 
         target = push_url or self.push_url
-        to_push: list[tuple[dict[str, Any], Path, list[int]]] = []
 
         for bucket in buckets:
             if len(bucket) == 1:
@@ -868,91 +885,77 @@ class CudaSegmentPacker:
                     frame=frame,
                     codec=active_codec,
                     push_url=push_url,
+                    client_gone=client_gone,
                 )
                 for oi in orig_indices:
                     results[oi] = dict(res) if oi == first_i else {**res, "built": False}
                 continue
 
+            to_push: list[tuple[dict[str, Any], Path, list[int]]] = []
             with self._gpu_lock:
-                t0 = time.perf_counter()
-                sink_len, sink_job, _ = self._ensure_sink_locked()
-                bsz = len(bucket)
-                job = self._clone_job(sink_job, batch_size=bsz)
-                self._prefill_glimmer_batched(job, [entry[2] for entry in bucket])
-                mx.synchronize()
-                prefill_dt = time.perf_counter() - t0
-                tot_bucket_tokens = sum(len(entry[2]) for entry in bucket)
-
-                for row_idx, (seg_id, path, fids, orig_indices) in enumerate(bucket):
-                    t_pack0 = time.perf_counter()
-                    tail_window = min(len(fids), self.window_size)
-                    arrays: dict[str, mx.array] = {
-                        "tail_ids": mx.array(
-                            np.asarray(fids[-tail_window:], dtype=np.int32)
-                        )
-                    }
-                    k_parts: dict[str, int] = {}
-                    v_parts: dict[str, int] = {}
-                    kv_bytes = 0
-                    for gidx in self.global_indices:
-                        c = job[gidx]
-                        k = mx.contiguous(
-                            c.keys[row_idx : row_idx + 1, :, sink_len : sink_len + len(fids), :]
-                        )
-                        v = mx.contiguous(
-                            c.values[row_idx : row_idx + 1, :, sink_len : sink_len + len(fids), :]
-                        )
-                        qk, qv = _pack_kv(k, v, active_codec)
-                        for p, arr in enumerate(qk):
-                            arrays[f"k.{gidx}.{p}"] = arr
-                            kv_bytes += arr.nbytes
-                        for p, arr in enumerate(qv):
-                            arrays[f"v.{gidx}.{p}"] = arr
-                            kv_bytes += arr.nbytes
-                        k_parts[str(gidx)] = len(qk)
-                        v_parts[str(gidx)] = len(qv)
-                    mx.eval(list(arrays.values()))
+                if client_gone():
+                    raise ClientGoneError(f"batch of {len(items)}")
+                job: list = []
+                arrays: dict[str, mx.array] = {}
+                try:
+                    t0 = time.perf_counter()
+                    sink_len, sink_job, _ = self._ensure_sink_locked()
+                    bsz = len(bucket)
+                    job = self._clone_job(sink_job, batch_size=bsz)
+                    self._prefill_glimmer_batched(job, [entry[2] for entry in bucket])
                     mx.synchronize()
-                    share_dt = prefill_dt * (len(fids) / max(tot_bucket_tokens, 1)) + (
-                        time.perf_counter() - t_pack0
-                    )
-                    meta, wpath = self._persist_packed_segment(
-                        seg_id,
-                        mkey,
-                        frame,
-                        path,
-                        fids,
-                        active_codec,
-                        arrays,
-                        k_parts,
-                        v_parts,
-                        kv_bytes,
-                        share_dt,
-                    )
-                    res_obj = {
-                        "segment": seg_id,
-                        "tokens": len(fids),
-                        "bytes": kv_bytes,
-                        "built": True,
-                        "codec": active_codec,
-                        "frame": frame,
-                        "pack_ms": round(share_dt * 1000.0, 2),
-                        "tok_per_s": round(len(fids) / max(share_dt, 1e-6), 1),
-                        "batch_size": bsz,
-                        "pushed": False,
-                    }
-                    for j, oi in enumerate(orig_indices):
-                        results[oi] = dict(res_obj) if j == 0 else {**res_obj, "built": False}
-                    if target:
-                        to_push.append((meta, wpath, orig_indices))
-                del job
-                mx.clear_cache()
+                    prefill_dt = time.perf_counter() - t0
+                    tot_bucket_tokens = sum(len(entry[2]) for entry in bucket)
 
-        for meta, wpath, orig_indices in to_push:
-            pushed = self._push_to_downstream(target, meta, wpath)
-            for oi in orig_indices:
-                if results[oi] is not None:
-                    results[oi]["pushed"] = pushed
+                    for row_idx, (seg_id, path, fids, orig_indices) in enumerate(bucket):
+                        t_pack0 = time.perf_counter()
+                        k_parts, v_parts, kv_bytes = self._pack_row(
+                            job, row_idx, sink_len, fids, active_codec, arrays
+                        )
+                        share_dt = prefill_dt * (len(fids) / max(tot_bucket_tokens, 1)) + (
+                            time.perf_counter() - t_pack0
+                        )
+                        meta, wpath = self._persist_packed_segment(
+                            seg_id,
+                            mkey,
+                            frame,
+                            path,
+                            fids,
+                            active_codec,
+                            arrays,
+                            k_parts,
+                            v_parts,
+                            kv_bytes,
+                            share_dt,
+                        )
+                        res_obj = {
+                            "segment": seg_id,
+                            "tokens": len(fids),
+                            "bytes": kv_bytes,
+                            "built": True,
+                            "codec": active_codec,
+                            "frame": frame,
+                            "pack_ms": round(share_dt * 1000.0, 2),
+                            "tok_per_s": round(len(fids) / max(share_dt, 1e-6), 1),
+                            "batch_size": bsz,
+                            "pushed": False,
+                        }
+                        for j, oi in enumerate(orig_indices):
+                            results[oi] = dict(res_obj) if j == 0 else {**res_obj, "built": False}
+                        if target:
+                            to_push.append((meta, wpath, orig_indices))
+                        arrays.clear()
+                finally:
+                    # A propagating traceback still references both containers.
+                    job.clear()
+                    arrays.clear()
+                    mx.clear_cache()
+
+            for meta, wpath, orig_indices in to_push:
+                pushed = self._push_to_downstream(target, meta, wpath)
+                for oi in orig_indices:
+                    if results[oi] is not None:
+                        results[oi]["pushed"] = pushed
 
         return [r for r in results if r is not None]
 
@@ -1004,6 +1007,20 @@ def make_handler(packer: CudaSegmentPacker):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _client_gone(self) -> bool:
+            try:
+                return not self.connection.recv(
+                    1, socket.MSG_PEEK | socket.MSG_DONTWAIT
+                )
+            except BlockingIOError:
+                return False
+            except ConnectionError:
+                return True
+
+        def _drop_connection(self, exc: ClientGoneError) -> None:
+            logger.info("Client left before its pack started: %s", exc)
+            self.close_connection = True
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or "0")
@@ -1063,7 +1080,16 @@ def make_handler(packer: CudaSegmentPacker):
                         frame=str(body.get("frame") or DEFAULT_SEGMENT_FRAME),
                         codec=body.get("codec"),
                         push_url=body.get("push_url"),
+                        client_gone=self._client_gone,
                     )
+                except ClientGoneError as exc:
+                    self._drop_connection(exc)
+                    return
+                except SegmentTooLargeError as exc:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
+                    )
+                    return
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -1096,7 +1122,16 @@ def make_handler(packer: CudaSegmentPacker):
                         frame=frame,
                         codec=codec,
                         push_url=push_url,
+                        client_gone=self._client_gone,
                     )
+                except ClientGoneError as exc:
+                    self._drop_connection(exc)
+                    return
+                except SegmentTooLargeError as exc:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
+                    )
+                    return
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -1130,6 +1165,11 @@ def make_handler(packer: CudaSegmentPacker):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
 
     return Handler
+
+
+def _exit_on_signal(signum: int, _frame: Any) -> None:
+    # A normal interpreter exit can wait on unfinished GPU work.
+    os._exit(128 + signum)
 
 
 def main() -> None:
@@ -1171,12 +1211,34 @@ def main() -> None:
         default=None,
         help="Optional downstream oMLX base URL to push newly packed segments to",
     )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help="Reject segments with more tokens than this (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--cache-limit-gb",
+        type=float,
+        default=4.0,
+        help="Freed GPU memory MLX may keep for reuse, in GiB (0 = none)",
+    )
+    parser.add_argument(
+        "--memory-limit-gb",
+        type=float,
+        default=0.0,
+        help="MLX memory guideline in GiB, not a hard cap (0 = MLX default)",
+    )
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, _exit_on_signal)
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    mx.set_cache_limit(int(args.cache_limit_gb * 1024**3))
+    if args.memory_limit_gb > 0:
+        mx.set_memory_limit(int(args.memory_limit_gb * 1024**3))
     aliases = [a.strip() for a in args.model_alias.split(",") if a.strip()]
     max_disk_bytes = (
         None if args.max_disk_gb <= 0 else int(args.max_disk_gb * (1024**3))
@@ -1190,6 +1252,7 @@ def main() -> None:
         default_codec=args.default_codec,
         chunk_size=args.chunk_size,
         push_url=args.push_url,
+        max_tokens=args.max_tokens,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(packer))
     logger.info("Listening on http://%s:%d", args.host, args.port)
