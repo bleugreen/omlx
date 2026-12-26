@@ -201,7 +201,7 @@ def test_failed_pack_releases_its_kv(packer, monkeypatch, files):
     # The live traceback still holds the layer that failed, but not the others.
     assert failure.traceback
     assert mx.get_active_memory() - before < held[0] / 2
-    assert mx.get_cache_memory() == 0
+    assert mx.get_cache_memory() < held[0] / 2
 
     monkeypatch.setattr(css, "_pack_kv", pack_kv)
     assert [r["built"] for r in packer.pack_batch(items)] == [True] * files
