@@ -34,7 +34,8 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 from http import HTTPStatus
@@ -78,7 +79,7 @@ _KIVI2_GROUP_SIZE = 64
 _KIVI2_SINK_TOKENS = 16
 DEFAULT_MAX_TOKENS = 32768
 _INTERIM_REPLY = b"HTTP/1.1 100 Continue\r\n\r\n"
-_RESET_WAIT_SECONDS = 0.1
+_CLIENT_CHECK_SECONDS = 1.0
 _SAFE_SEGMENT_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 _LM_2_VALS = (-1.510418, -0.452780, 0.452780, 1.510418)
@@ -568,6 +569,16 @@ class CudaSegmentPacker:
             logger.warning("Push to %s failed for %s: %s", target_url, meta["segment_id"], exc)
         return False
 
+    @contextmanager
+    def _gpu_turn(self, client_gone: Callable[[], bool]) -> Iterator[None]:
+        while not self._gpu_lock.acquire(timeout=_CLIENT_CHECK_SECONDS):
+            if client_gone():
+                raise ClientGoneError
+        try:
+            yield
+        finally:
+            self._gpu_lock.release()
+
     def _encode(self, path: str, content: str) -> list[int]:
         fids = list(
             self.tokenizer.encode(frame_text(path, content), add_special_tokens=False).ids
@@ -653,7 +664,7 @@ class CudaSegmentPacker:
 
         fids = self._encode(path, content)
 
-        with self._gpu_lock:
+        with self._gpu_turn(client_gone):
             # Double-check after acquiring lock in case another request just packed it.
             if weights_path.is_file() and meta_path.is_file():
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -665,9 +676,6 @@ class CudaSegmentPacker:
                     "codec": meta["codec"],
                     "frame": meta["frame"],
                 }
-
-            if client_gone():
-                raise ClientGoneError(seg_id)
 
             job: list = []
             arrays: dict[str, mx.array] = {}
@@ -896,9 +904,7 @@ class CudaSegmentPacker:
                 continue
 
             to_push: list[tuple[dict[str, Any], Path, list[int]]] = []
-            with self._gpu_lock:
-                if client_gone():
-                    raise ClientGoneError(f"batch of {len(items)}")
+            with self._gpu_turn(client_gone):
                 job: list = []
                 arrays: dict[str, mx.array] = {}
                 try:
@@ -1015,15 +1021,14 @@ def make_handler(packer: CudaSegmentPacker):
             self.wfile.write(body)
 
         def _client_gone(self) -> bool:
+            """Whether the client closed its connection, known from the second call on."""
             try:
                 if self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
                     return False
                 if self.request_version != "HTTP/1.1":
                     return False
                 # EOF can also come from a client that only finished sending. A closed
-                # one answers the first write with a reset, which fails the second.
-                self.connection.sendall(_INTERIM_REPLY)
-                time.sleep(_RESET_WAIT_SECONDS)
+                # one answers this write with a reset, which fails the next call's.
                 self.connection.sendall(_INTERIM_REPLY)
             except BlockingIOError:
                 return False
@@ -1031,8 +1036,8 @@ def make_handler(packer: CudaSegmentPacker):
                 return True
             return False
 
-        def _drop_connection(self, exc: ClientGoneError) -> None:
-            logger.info("Client left before its pack started: %s", exc)
+        def _drop_connection(self) -> None:
+            logger.info("Client left before its pack started")
             self.close_connection = True
 
         def _read_json(self) -> dict[str, Any]:
@@ -1095,8 +1100,8 @@ def make_handler(packer: CudaSegmentPacker):
                         push_url=body.get("push_url"),
                         client_gone=self._client_gone,
                     )
-                except ClientGoneError as exc:
-                    self._drop_connection(exc)
+                except ClientGoneError:
+                    self._drop_connection()
                     return
                 except SegmentTooLargeError as exc:
                     self._send_json(
@@ -1137,8 +1142,8 @@ def make_handler(packer: CudaSegmentPacker):
                         push_url=push_url,
                         client_gone=self._client_gone,
                     )
-                except ClientGoneError as exc:
-                    self._drop_connection(exc)
+                except ClientGoneError:
+                    self._drop_connection()
                     return
                 except SegmentTooLargeError as exc:
                     self._send_json(

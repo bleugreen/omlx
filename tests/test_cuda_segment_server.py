@@ -3,7 +3,6 @@
 
 import http.client
 import json
-import select
 import signal
 import socket
 import subprocess
@@ -221,14 +220,8 @@ def test_only_a_client_that_left_while_waiting_is_not_packed(
         received.set()
         return encode(path, content)
 
-    finish_request, accepted = server.finish_request, []
-
-    def record_request(request, address):
-        accepted.append(request)
-        finish_request(request, address)
-
     monkeypatch.setattr(packer, "_encode", signal_encode)
-    monkeypatch.setattr(server, "finish_request", record_request)
+    monkeypatch.setattr(css, "_CLIENT_CHECK_SECONDS", 0.05)
     head = f"POST {route} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
     with socket.create_connection(server.server_address, timeout=30) as client:
         with packer._gpu_lock:
@@ -236,17 +229,18 @@ def test_only_a_client_that_left_while_waiting_is_not_packed(
             assert received.wait(30)
             if half_closed:
                 client.shutdown(socket.SHUT_WR)
+                probes = css._INTERIM_REPLY * 3
+                assert client.recv(len(probes), socket.MSG_WAITALL) == probes
             else:
                 client.close()
-            # The request is read, so only the client's EOF makes this readable.
-            assert select.select(accepted, [], [], 30)[0]
+                # Joins the handler, which has to give up without the GPU lock.
+                server.shutdown()
+                server.server_close()
         if half_closed:
             reply = http.client.HTTPResponse(client)
             reply.begin()
             assert reply.status == 200
             assert json.loads(reply.read())
-    server.shutdown()
-    server.server_close()
     packed = (2 if route.endswith("batch") else 1) if half_closed else 0
     assert packer.stats()["packed_count"] == packed
 
