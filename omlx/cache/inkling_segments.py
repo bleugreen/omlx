@@ -2444,8 +2444,12 @@ class KVSegmentStore:
         separators: bool = False,
         replay_tokens: int = 0,
         custom_sink_ids: list[int] | None = None,
-    ) -> tuple[list, list[int], int, int]:
-        """Stitch segments into a NoPE KV cache; returns ``(cache, reprefill_ids, total_tokens, reused_tokens)``."""
+    ) -> tuple[list, list[int], int, int, bool]:
+        """Stitch segments into a NoPE KV cache.
+
+        Returns ``(cache, reprefill_ids, total_tokens, reused_tokens, used_tail)``.
+        ``used_tail`` tells whether a retained sliding-window tail was installed.
+        """
         if not segment_ids:
             raise ValueError("segments must be a non-empty list")
         resolved = self._resolve_segments(
@@ -2476,9 +2480,11 @@ class KVSegmentStore:
         window = _sliding_window_size(inner)
         last_seg = segments[-1]
         multi = len(segments) > 1
+        # Another thread can drop the segment tail under memory pressure.
+        tail = None if multi else last_seg.tail
 
         if not separators:
-            use_tail = not multi and last_seg.tail is not None and replay_tokens <= 0
+            use_tail = tail is not None and replay_tokens <= 0
             trim = (
                 0
                 if use_tail
@@ -2550,11 +2556,11 @@ class KVSegmentStore:
                     cache[kv_idx].values = v_cat
                     cache[kv_idx].offset = total_len
                     to_eval.extend((k_cat, v_cat))
-            if use_tail and last_seg.tail is not None:
+            if use_tail:
                 for idx, entry in enumerate(cache):
                     if idx in global_set:
                         continue
-                    kind, meta, snap = last_seg.tail[idx]
+                    kind, meta, snap = tail[idx]
                     if kind == "rotating":
                         max_size, keep, offset, r_idx = meta
                         c = type(entry)(max_size=max_size, keep=keep)
@@ -2574,10 +2580,10 @@ class KVSegmentStore:
             reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
             reused_tokens = sink_len + reused_seg_tokens
             total_tokens = reused_tokens + len(reprefill_ids)
-            return cache, reprefill_ids, total_tokens, reused_tokens
+            return cache, reprefill_ids, total_tokens, reused_tokens, use_tail
 
         if not multi:
-            use_tail = last_seg.tail is not None
+            use_tail = tail is not None
             needed = max(
                 0,
                 min(window, last_seg.tokens, len(last_seg.tail_ids))
@@ -2593,11 +2599,11 @@ class KVSegmentStore:
             mounted = sink_len + _append_global_kv(
                 inner, cache, global_indices, last_seg, trim
             )
-            if use_tail and last_seg.tail is not None:
+            if use_tail:
                 for idx, entry in enumerate(cache):
                     if idx in global_set:
                         continue
-                    kind, meta, snap = last_seg.tail[idx]
+                    kind, meta, snap = tail[idx]
                     if kind == "rotating":
                         max_size, keep, offset, r_idx = meta
                         c = type(entry)(max_size=max_size, keep=keep)
@@ -2618,7 +2624,7 @@ class KVSegmentStore:
                         cache[idx] = sink_cloned[idx]
                 _restore_cache(inner, cache)
             total_tokens = sink_len + last_seg.tokens
-            return cache, reprefill_ids, total_tokens, mounted
+            return cache, reprefill_ids, total_tokens, mounted, use_tail
 
         # Invariant: multi-file mounts with separators=True prefill short BF16 KVLink
         # separators between frozen segments so boundary tokens attend causally.
@@ -2643,7 +2649,7 @@ class KVSegmentStore:
                     [] if needed == 0 else seg.tail_ids[-needed:].tolist()
                 ) + sep_ids
                 total_tokens += mounted_seg + len(reprefill_ids)
-                return cache, reprefill_ids, total_tokens, reused_tokens
+                return cache, reprefill_ids, total_tokens, reused_tokens, False
             mounted_seg = _append_global_kv(inner, cache, global_indices, seg, 0)
             reused_tokens += mounted_seg
             _reset_conv_states(cache, global_set)
@@ -2736,7 +2742,7 @@ class KVSegmentStore:
                 mounted_cache, prefix_tokens, reused_prefix = cached_mount
                 from_mounted_cache = True
             else:
-                mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
+                mounted_cache, reprefill_ids, prefix_tokens, reused_prefix, _ = (
                     self.assemble_cache(
                         inner,
                         tokenizer,
@@ -2760,7 +2766,7 @@ class KVSegmentStore:
                         self._mounted_prefixes.popitem(last=False)
                 from_mounted_cache = True
         elif segment_ids:
-            mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
+            mounted_cache, reprefill_ids, prefix_tokens, reused_prefix, _ = (
                 self.assemble_cache(
                     inner,
                     tokenizer,
@@ -3183,7 +3189,7 @@ class KVSegmentStore:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
             )
-            cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
+            cache, reprefill_ids, prefix_tokens, reused_prefix, _ = self.assemble_cache(
                 inner,
                 tokenizer,
                 model_key,

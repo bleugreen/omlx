@@ -214,7 +214,7 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert exc.value.missing == ["deadbeef"]
 
     # Default one-pass zero-separator mount with replay_tokens=0 mounts all segment KVs directly.
-    cache_notail, reprefill, total_tok, reused_tok = store.assemble_cache(
+    cache_notail, reprefill, total_tok, reused_tok, used_notail = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2.segment_id]
     )
     assert reprefill == []
@@ -229,21 +229,22 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert cache_notail[2].cache[inkling_cache.VALUES] is not None
 
     # One-pass mount with explicit replay_tokens trims and returns exact replay ids.
-    cache_rep, reprefill_rep, total_rep, reused_rep = store.assemble_cache(
+    cache_rep, reprefill_rep, total_rep, reused_rep, _ = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2.segment_id], replay_tokens=4
     )
     assert len(reprefill_rep) == 4
     assert cache_rep[0].offset == total_rep - 4 == reused_rep
 
     # Single-file mount with keep_tail=True skips re-prefill.
-    cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1 = store.assemble_cache(
+    cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1, used_tail1 = store.assemble_cache(
         model, tok, "inkling-test", [s2_tail.segment_id]
     )
+    assert (used_notail, used_tail1) == (False, True)
     assert reprefill_tail1 == []
     assert cache_tail1[0].offset == total_tok_tail1 == reused_tail1
 
     # Opt-in legacy serial-separator path still preserves KVLink separators and trailing_tokens trim.
-    _, reprefill_trimmed, _, _ = store.assemble_cache(
+    _, reprefill_trimmed, _, _, _ = store.assemble_cache(
         model,
         tok,
         "inkling-test",
@@ -253,7 +254,7 @@ def test_segment_stitch_assembly_and_batched_decisions():
     )
     assert reprefill_trimmed == []
 
-    cache_tail2, reprefill_tail2, total_tok_tail2, reused_tail2 = store.assemble_cache(
+    cache_tail2, reprefill_tail2, total_tok_tail2, reused_tail2, _ = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2_tail.segment_id], separators=True
     )
     assert len(reprefill_tail2) > 0
@@ -1055,8 +1056,8 @@ def test_inkling_segment_codec_versioning_and_kivi2_roundtrip(tmp_path):
     got_a4 = reloaded.get(seg_a4.segment_id)
     assert got_k2 is not None and got_k2.codec == CODEC_KIVI2_G64_SINK16
     assert got_a4 is not None and got_a4.codec == CODEC_AFFINE4_G64
-    c_k2, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_k2.segment_id])
-    c_a4, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_a4.segment_id])
+    c_k2, _, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_k2.segment_id])
+    c_a4, _, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_a4.segment_id])
     assert c_k2[0].offset == c_a4[0].offset
 
     # Unknown future codec headers are rejected safely as misses.
@@ -1347,15 +1348,15 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
         [s1_ch.segment_id, s2_ch.segment_id],
         [s1_mid.segment_id, s2_mid.segment_id],
     ):
-        c0, rep0, tot0, reused0 = reloaded.assemble_cache(model, tok, "inkling-loop", sids)
+        c0, rep0, tot0, reused0, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids)
         assert rep0 == [] and tot0 == reused0 == sink_len + s1_rht.tokens + s2_rht.tokens
         assert c0[global_indices[0]].keys.shape == (1, 1, tot0, 128)
         assert mx.array_equal(c0[global_indices[0]].keys[:, :, :sink_len, :], sink_cache[global_indices[0]].keys[:, :, :sink_len, :]).item()
 
-        c4, rep4, tot4, reused4 = reloaded.assemble_cache(model, tok, "inkling-loop", sids, replay_tokens=4)
+        c4, rep4, tot4, reused4, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, replay_tokens=4)
         assert len(rep4) == 4 and reused4 == tot4 - 4
 
-        cs, reps, _, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, separators=True)
+        cs, reps, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, separators=True)
         assert len(reps) > 0 and cs[global_indices[0]].offset > sink_len
 
     # Verify direct-to-dest multi-segment unpack is bit-exact against single-segment unpack + concat!
@@ -1365,7 +1366,7 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
         ([reloaded.get(s1_rht.segment_id), reloaded.get(s2_rht.segment_id)], CODEC_RHT_LM_K3V2),
         ([reloaded.get(s1_mid.segment_id), reloaded.get(s2_mid.segment_id)], CODEC_MIDLOOP_K322_V2),
     ):
-        c_dir, _, _, _ = reloaded.assemble_cache(
+        c_dir, _, _, _, _ = reloaded.assemble_cache(
             model, tok, "inkling-loop", [seg_pair[0].segment_id, seg_pair[1].segment_id], replay_tokens=4
         )
         p_map = loop_chain_parents(model, global_indices, codec=codec_name)
@@ -1419,7 +1420,7 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
             assert mx.array_equal(mounted_dir[gi][1], v_ref).item()
 
     # Mixed-codec mount (affine4 + midloop_k322_v2) falls back cleanly.
-    c_mix, rep_mix, tot_mix, _ = reloaded.assemble_cache(
+    c_mix, rep_mix, tot_mix, _, _ = reloaded.assemble_cache(
         model, tok, "inkling-loop", [s1_a4.segment_id, s2_mid.segment_id]
     )
     assert rep_mix == [] and c_mix[global_indices[0]].offset == tot_mix
@@ -2216,13 +2217,13 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     # Verify custom_sink_ids mounts system+tools prefix ahead of pre-packed segments
     # and caches the custom sink across turns without re-packing seg.
     custom_ids = tok.encode("<sys><tools:read_file><user>Reference files:\n")
-    cache1, _, total1, reused1 = store.assemble_cache(
+    cache1, _, total1, reused1, _ = store.assemble_cache(
         model, tok, "tiny-seg", [seg.segment_id], custom_sink_ids=custom_ids
     )
     assert reused1 == len(custom_ids) + seg.tokens == total1
     assert cache1[0].offset == reused1
     assert len(store._custom_sinks) == 1
-    cache2, _, _, reused2 = store.assemble_cache(
+    cache2, _, _, reused2, _ = store.assemble_cache(
         model, tok, "tiny-seg", [seg.segment_id], custom_sink_ids=custom_ids
     )
     assert reused2 == reused1 and len(store._custom_sinks) == 1
@@ -2385,6 +2386,7 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
         (seg.segment_id,),
         "inkling-file-v1",
         tuple(tok.encode(prefix_text)),
+        False,
     )
     assert ck["tools"] is not None and ck["tools"][0]["function"]["name"] == "read_file"
     assert _SENTINEL not in ck["_prepared_prompt"][0]
@@ -2994,8 +2996,10 @@ async def _mounted_muse_chat(monkeypatch, tmp_path):
             prompt_ids=list(admitted[-1].prompt_token_ids),
         )
 
-    def segment(path, content, frame="inkling-file-v1"):
-        built, _ = store.build_segment(lm, tok, "tiny-muse", path, content, frame=frame)
+    def segment(path, content, frame="inkling-file-v1", keep_tail=False):
+        built, _ = store.build_segment(
+            lm, tok, "tiny-muse", path, content, frame=frame, keep_tail=keep_tail
+        )
         return built.segment_id
 
     await engine._engine.engine.start()
@@ -3141,6 +3145,61 @@ async def test_mounted_chat_remounts_segments_after_scheduler_recovery(
         assert forwarded == expected_forwarded
         assert recovered.cached_tokens == mounted
         _assert_same_generation(recovered, expected)
+
+
+async def test_mounted_chat_never_reuses_kv_from_before_a_tail_upgrade(
+    monkeypatch, tmp_path
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        source = ("a.rs", "pub const SALT: u32 = 7;")
+        segments = [rig.segment(*source)]
+        tailless = await rig.chat(segments, _MOUNTED_TURN_1)
+        tailless_cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        assert [rig.segment(*source, keep_tail=True)] == segments
+        upgraded = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert upgraded.prompt_ids == cold.prompt_ids == tailless_cold.prompt_ids
+        assert upgraded.cached_tokens == cold.cached_tokens == tailless.cached_tokens
+        _assert_same_generation(upgraded, cold)
+        # The two stitches generate differently, so the comparison can see wrong KV.
+        assert cold.logprobs != pytest.approx(tailless_cold.logprobs, abs=1e-4)
+
+        warm = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert warm.cached_tokens > tailless.prompt_tokens
+        _assert_same_generation(warm, cold)
+
+
+async def test_mounted_chat_recovery_rekeys_a_segment_that_gained_its_tail(
+    monkeypatch, tmp_path
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+        source = ("a.rs", "pub const SALT: u32 = 7;")
+        segments = [rig.segment(*source)]
+        tailless = await rig.chat(segments, _MOUNTED_TURN_1)
+
+        forward = LanguageModel.__call__
+        pending = [RuntimeError("Memory limit exceeded during prefill")]
+
+        def _upgrade_then_fail(self, inputs, *args, **kwargs):
+            if pending:
+                error = pending.pop()
+                assert [rig.segment(*source, keep_tail=True)] == segments
+                raise error
+            return forward(self, inputs, *args, **kwargs)
+
+        monkeypatch.setattr(LanguageModel, "__call__", _upgrade_then_fail)
+        recovered = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert not pending
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert recovered.cached_tokens == cold.cached_tokens == tailless.cached_tokens
+        _assert_same_generation(recovered, cold)
+
+        warm = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert warm.cached_tokens > tailless.prompt_tokens
+        _assert_same_generation(warm, cold)
 
 
 @pytest.mark.parametrize("lost", ["index", "payload"])

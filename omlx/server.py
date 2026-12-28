@@ -6186,6 +6186,7 @@ async def create_chat_completion(
                     reprefill_ids,
                     _mounted_total,
                     reused_tokens,
+                    used_tail,
                 ) = await loop.run_in_executor(
                     get_mlx_executor(), rebuild_mounted_cache
                 )
@@ -6220,6 +6221,7 @@ async def create_chat_completion(
                     tuple(segment_ids),
                     request.segment_frame,
                     tuple(prefix_ids),
+                    used_tail,
                 ),
             }
 

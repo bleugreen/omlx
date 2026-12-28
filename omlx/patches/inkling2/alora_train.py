@@ -248,7 +248,7 @@ class InklingSegmentPrefixLoader:
                 inner, tokenizer, model_key, path, content, frame=frame, codec=codec
             )
             seg_ids.append(seg.segment_id)
-        cache, reprefill_ids, prefix_tokens, _ = self.store.assemble_cache(
+        cache, reprefill_ids, prefix_tokens, _, _ = self.store.assemble_cache(
             inner,
             tokenizer,
             model_key,

@@ -20,8 +20,9 @@ if TYPE_CHECKING:
 DECODE_RATE_WINDOW_S = 3.0
 _DECODE_MARK_INTERVAL_S = 0.5
 
-MountedCacheKey = tuple[str, tuple[str, ...], str, tuple[int, ...]]
-MountCacheBuilder = Callable[[], tuple[list, list[int], int, int]]
+# (model, segment IDs, frame, prefix token IDs, whether the stitch used a retained tail)
+MountedCacheKey = tuple[str, tuple[str, ...], str, tuple[int, ...], bool]
+MountCacheBuilder = Callable[[], tuple[list, list[int], int, int, bool]]
 DecodeMarks = tuple[tuple[float, int], ...]
 
 

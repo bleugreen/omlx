@@ -12146,7 +12146,8 @@ class Scheduler:
             return
         mounted_base = None
         if request.prompt_cache is None and request.rebuild_mounted_cache is not None:
-            cache, _, _, reused_tokens = request.rebuild_mounted_cache()
+            cache, _, _, reused_tokens, used_tail = request.rebuild_mounted_cache()
+            request.mounted_cache_key = (*request.mounted_cache_key[:-1], used_tail)
             request.prompt_cache = cache
             request.cached_tokens = reused_tokens
             request.remaining_tokens = request.prompt_token_ids[reused_tokens:]
