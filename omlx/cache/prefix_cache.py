@@ -1229,7 +1229,7 @@ class BlockAwarePrefixCache(CacheManager):
         )
 
         mounted_base_tokens = getattr(boundary_snapshots, "mounted_base_tokens", 0)
-        if split_gdn_layout and mounted_base_tokens and len(tokens) <= mounted_base_tokens:
+        if split_gdn_layout and len(tokens) <= mounted_base_tokens:
             return None
 
         # Get or create block table
