@@ -2886,7 +2886,7 @@ _INKLING_BLOCK = 64
 def _mounted_inkling_chat(monkeypatch, tmp_path):
     """Serve a tiny Inkling 2, whose sliding ArraysCache state lives in sidecars."""
     monkeypatch.setattr(Scheduler, "_ARRAYS_CACHE_BLOCK_SIZE", _INKLING_BLOCK)
-    model = _inkling2_tiny(**_TINY_PLAIN)
+    model = _inkling2_tiny(**_TINY_PLAIN, head_dim=64, swa_head_dim=64)
     mx.eval(model.parameters())
     return _mounted_chat(
         monkeypatch,
@@ -3109,6 +3109,24 @@ async def test_mounted_chat_reuses_kv_past_a_multi_block_inkling_mount(
         assert warm.cached_tokens == shared
         assert cold.forwarded - warm.forwarded == shared - mounted
         _assert_same_generation(warm, cold)
+
+
+async def test_mounted_inkling_chat_restitches_without_a_suffix_checkpoint(
+    monkeypatch, tmp_path
+):
+    async with _mounted_inkling_chat(monkeypatch, tmp_path) as rig:
+        segments = [rig.segment("a.rs", "pub fn salt() -> u32 { SALT } " * 40)]
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        sidecars = list((tmp_path / "kv").glob("**/_gdn_sidecars/**/*.safetensors"))
+        assert sidecars
+        for sidecar in sidecars:
+            sidecar.unlink()
+
+        fallback = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert fallback.cached_tokens == cold.cached_tokens == first.cached_tokens
+        assert fallback.forwarded == cold.forwarded
+        _assert_same_generation(fallback, cold)
 
 
 async def test_mounted_chat_never_reuses_another_mounts_or_plain_kv(monkeypatch, tmp_path):
