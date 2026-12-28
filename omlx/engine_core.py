@@ -49,7 +49,7 @@ from .exceptions import (
 )
 from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
-from .request import Request, RequestOutput, SamplingParams
+from .request import MountedCacheKey, Request, RequestOutput, SamplingParams
 from .scheduler import Scheduler, SchedulerConfig, _sync_and_clear_cache
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
@@ -824,6 +824,7 @@ class EngineCore:
         prebuilt_prompt_cache: Optional[List[Any]] = None,
         prebuilt_cached_tokens: int = 0,
         prebuilt_remaining_tokens: Optional[List[int]] = None,
+        mounted_cache_key: MountedCacheKey | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -857,6 +858,7 @@ class EngineCore:
             sampling_params=sampling_params,
             tools=tools,
             adapter=adapter,
+            mounted_cache_key=mounted_cache_key,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,

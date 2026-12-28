@@ -1277,6 +1277,7 @@ class BatchedEngine(BaseEngine):
             prebuilt_prompt_cache=kwargs.get("prebuilt_prompt_cache"),
             prebuilt_cached_tokens=int(kwargs.get("prebuilt_cached_tokens", 0) or 0),
             prebuilt_remaining_tokens=kwargs.get("prebuilt_remaining_tokens"),
+            mounted_cache_key=kwargs.get("mounted_cache_key"),
             **specprefill_kwargs,
         )
 
@@ -1377,6 +1378,7 @@ class BatchedEngine(BaseEngine):
             prebuilt_prompt_cache=kwargs.get("prebuilt_prompt_cache"),
             prebuilt_cached_tokens=int(kwargs.get("prebuilt_cached_tokens", 0) or 0),
             prebuilt_remaining_tokens=kwargs.get("prebuilt_remaining_tokens"),
+            mounted_cache_key=kwargs.get("mounted_cache_key"),
             **specprefill_kwargs,
         )
 

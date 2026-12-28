@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 DECODE_RATE_WINDOW_S = 3.0
 _DECODE_MARK_INTERVAL_S = 0.5
 
+MountedCacheKey = tuple[str, tuple[str, ...], str, tuple[int, ...]]
 DecodeMarks = tuple[tuple[float, int], ...]
 
 
@@ -279,8 +280,10 @@ class Request:
         return None if self.adapter is None else ("lora", self.adapter)
 
     @property
-    def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
+    def vlm_extra_keys_for_cache(self) -> tuple[str, ...] | tuple[str, MountedCacheKey] | None:
+        """Return whole-request prefix-cache identity."""
+        if self.mounted_cache_key is not None:
+            return ("mounted-segments-v1", self.mounted_cache_key)
         if self.vlm_image_hash:
             return (self.vlm_image_hash,)
         return self.lora_cache_keys
@@ -349,6 +352,7 @@ class Request:
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
     bypass_prefix_cache: bool = False
+    mounted_cache_key: MountedCacheKey | None = None
 
     def __post_init__(self) -> None:
         if self.bypass_prefix_cache:
