@@ -852,6 +852,7 @@ class EngineCore:
             sampling_params = SamplingParams()
 
         has_prebuilt = prebuilt_prompt_cache is not None
+        unkeyed_prebuilt = has_prebuilt and mounted_cache_key is None
         request = Request(
             request_id=request_id,
             prompt=prompt,
@@ -866,8 +867,8 @@ class EngineCore:
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
-            skip_cache_store=True if has_prebuilt else skip_cache_store,
-            bypass_prefix_cache=True if has_prebuilt else bypass_prefix_cache,
+            skip_cache_store=unkeyed_prebuilt or skip_cache_store,
+            bypass_prefix_cache=unkeyed_prebuilt or bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,

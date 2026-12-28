@@ -12143,9 +12143,16 @@ class Scheduler:
     ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
+        mounted_base = None
         if request.prompt_cache is not None:
-            self._prefix_cache_prepared.add(request.request_id)
-            return
+            if request.mounted_cache_key is None or request.bypass_prefix_cache:
+                self._prefix_cache_prepared.add(request.request_id)
+                return
+            mounted_base = (
+                request.prompt_cache,
+                request.cached_tokens,
+                request.remaining_tokens,
+            )
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -12153,6 +12160,9 @@ class Scheduler:
         )
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
+
+        if mounted_base is not None:
+            minimum_prefix = max(minimum_prefix, mounted_base[1] + 1)
 
         prefix_cache = self._prefix_cache_for(request)
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
@@ -12374,6 +12384,19 @@ class Scheduler:
                 request.pending_prefix_cache_tokens = request.cached_tokens
         else:
             request.remaining_tokens = request.prompt_token_ids
+
+        if mounted_base is not None:
+            if request.cached_tokens <= mounted_base[1]:
+                if request.block_table is not None:
+                    prefix_cache.release_cache(request.request_id)
+                    request.block_table = None
+                request.prompt_cache, request.cached_tokens, request.remaining_tokens = (
+                    mounted_base
+                )
+                request.shared_prefix_blocks = 0
+                request.pending_prefix_cache_tokens = 0
+            self._prefix_cache_prepared.add(request.request_id)
+            return
 
         # Lightning-MTP has a small prompt-history cache separate from the
         # backbone KV restored above.  Bind an exact cache-boundary sidecar (when

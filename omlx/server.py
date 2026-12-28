@@ -6214,8 +6214,12 @@ async def create_chat_completion(
                 "prebuilt_prompt_cache": mounted_cache,
                 "prebuilt_cached_tokens": reused_tokens,
                 "prebuilt_remaining_tokens": remaining_tokens,
-                "skip_cache_store": True,
-                "bypass_prefix_cache": True,
+                "mounted_cache_key": (
+                    resolved_model,
+                    tuple(segment_ids),
+                    request.segment_frame,
+                    tuple(prefix_ids),
+                ),
             }
 
         validate_context_window(num_prompt_tokens, request.model)
