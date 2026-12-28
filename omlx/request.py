@@ -358,6 +358,7 @@ class Request:
     tools: list[dict[str, Any]] | None = None
     bypass_prefix_cache: bool = False
     mounted_cache_key: MountedCacheKey | None = None
+    mounted_base_tokens: int = 0
     rebuild_mounted_cache: MountCacheBuilder | None = None
 
     def __post_init__(self) -> None:

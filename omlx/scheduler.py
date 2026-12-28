@@ -2602,6 +2602,7 @@ class _BoundarySnapshotProvider:
         in_memory_snapshots: dict[int, Any],
         paged_ssd_manager: Any | None = None,
         tail_terminal_token_count: int | None = None,
+        mounted_base_tokens: int = 0,
     ) -> None:
         self._store = store
         self._request_id = request_id
@@ -2610,6 +2611,7 @@ class _BoundarySnapshotProvider:
         self._paged_ssd_manager = paged_ssd_manager
         # Set when the stored sequence ends on a tail snapshot, not a boundary.
         self.tail_terminal_token_count = tail_terminal_token_count
+        self.mounted_base_tokens = mounted_base_tokens
         self.keep_staged_files = False
 
     def __contains__(self, tc: int) -> bool:
@@ -10632,6 +10634,7 @@ class Scheduler:
             in_memory_snapshots=extracted_in_memory,
             paged_ssd_manager=self.paged_ssd_cache_manager,
             tail_terminal_token_count=latest_tc if tail_terminal else None,
+            mounted_base_tokens=_request_count(request, "mounted_base_tokens"),
         )
 
         token_sequence = (
@@ -12150,6 +12153,7 @@ class Scheduler:
             request.mounted_cache_key = (*request.mounted_cache_key[:-1], used_tail)
             request.prompt_cache = cache
             request.cached_tokens = reused_tokens
+            request.mounted_base_tokens = reused_tokens
             request.remaining_tokens = request.prompt_token_ids[reused_tokens:]
         if request.prompt_cache is not None:
             if request.mounted_cache_key is None or request.bypass_prefix_cache:

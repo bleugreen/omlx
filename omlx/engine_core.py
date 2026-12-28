@@ -884,6 +884,8 @@ class EngineCore:
         if has_prebuilt:
             request.prompt_cache = prebuilt_prompt_cache
             request.cached_tokens = max(0, int(prebuilt_cached_tokens))
+            if mounted_cache_key is not None:
+                request.mounted_base_tokens = request.cached_tokens
             request.packed_prefill_excluded = True
             if prebuilt_remaining_tokens is not None:
                 request.remaining_tokens = list(prebuilt_remaining_tokens)
