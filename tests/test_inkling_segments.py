@@ -66,7 +66,8 @@ from omlx.patches.mlx_vlm_muse_glimmer_compat import (  # noqa: E402
     apply_mlx_vlm_muse_glimmer_compat_patch,
 )
 from omlx.request import SamplingParams  # noqa: E402
-from omlx.scheduler import SchedulerConfig  # noqa: E402
+from omlx.scheduler import Scheduler, SchedulerConfig  # noqa: E402
+from tests.test_inkling_vlm_mtp import _TINY_PLAIN, _inkling2_tiny  # noqa: E402
 
 
 class _TinyInklingTokenizer:
@@ -2853,8 +2854,7 @@ class _MountedChatTokenizer(_TinyInklingTokenizer):
         return out + ("<assistant>" if add_generation_prompt else "")
 
 
-@contextlib.asynccontextmanager
-async def _mounted_muse_chat(monkeypatch, tmp_path):
+def _mounted_muse_chat(monkeypatch, tmp_path):
     """Serve a tiny sliding + NoPE Muse Glimmer through the real chat route and Scheduler."""
     apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.models.muse_glimmer.config import TextConfig
@@ -2876,18 +2876,47 @@ async def _mounted_muse_chat(monkeypatch, tmp_path):
     )
     lm = LanguageModel(config)
     mx.eval(lm.parameters())
-    tok = _MountedChatTokenizer()
+    adapter = VLMModelAdapter(SimpleNamespace(language_model=lm, config=config))
+    return _mounted_chat(monkeypatch, tmp_path, lm, adapter, "muse_glimmer")
 
-    engine = BatchedEngine("tiny-muse")
+
+_INKLING_BLOCK = 64
+
+
+def _mounted_inkling_chat(monkeypatch, tmp_path):
+    """Serve a tiny Inkling 2, whose sliding ArraysCache state lives in sidecars."""
+    monkeypatch.setattr(Scheduler, "_ARRAYS_CACHE_BLOCK_SIZE", _INKLING_BLOCK)
+    model = _inkling2_tiny(**_TINY_PLAIN)
+    mx.eval(model.parameters())
+    return _mounted_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        model,
+        "inkling2",
+        paged_cache_block_size=_INKLING_BLOCK,
+        prefill_step_size=_INKLING_BLOCK,
+        gdn_ssd_split_enabled=True,
+    )
+
+
+@contextlib.asynccontextmanager
+async def _mounted_chat(
+    monkeypatch, tmp_path, lm, served_model, config_model_type, **scheduler_options
+):
+    tok = _MountedChatTokenizer()
+    engine = BatchedEngine("tiny-mounted")
     engine._model = lm
     engine._tokenizer = tok
     engine._engine = AsyncEngineCore(
-        VLMModelAdapter(SimpleNamespace(language_model=lm, config=config)),
+        served_model,
         tok,
         EngineConfig(
-            model_name="tiny-muse",
+            model_name="tiny-mounted",
             scheduler_config=SchedulerConfig(
-                model_name="tiny-muse", paged_ssd_cache_dir=str(tmp_path / "kv")
+                model_name="tiny-mounted",
+                paged_ssd_cache_dir=str(tmp_path / "kv"),
+                **scheduler_options,
             ),
         ),
     )
@@ -2908,7 +2937,7 @@ async def _mounted_muse_chat(monkeypatch, tmp_path):
                 engine_type="llm",
                 model_context_length=4096,
                 preserve_thinking_default=False,
-                config_model_type="muse_glimmer",
+                config_model_type=config_model_type,
             )
 
         async def get_engine(self, model_id, **kwargs):
@@ -2925,13 +2954,13 @@ async def _mounted_muse_chat(monkeypatch, tmp_path):
     monkeypatch.setattr(server._server_state, "settings_manager", None)
 
     forwarded: list[int] = []
-    forward = LanguageModel.__call__
+    forward = type(lm).__call__
 
     def _counting_forward(self, inputs, *args, **kwargs):
         forwarded.append(inputs.shape[1])
         return forward(self, inputs, *args, **kwargs)
 
-    monkeypatch.setattr(LanguageModel, "__call__", _counting_forward)
+    monkeypatch.setattr(type(lm), "__call__", _counting_forward)
 
     admitted = []
     add_request = scheduler.add_request
@@ -2948,7 +2977,7 @@ async def _mounted_muse_chat(monkeypatch, tmp_path):
 
     async def post(segments, messages, *, stream=False, cache=True, frame=None):
         body = {
-            "model": "tiny-muse",
+            "model": "tiny-mounted",
             "segments": segments,
             "messages": messages,
             "max_tokens": 4,
@@ -2998,7 +3027,7 @@ async def _mounted_muse_chat(monkeypatch, tmp_path):
 
     def segment(path, content, frame="inkling-file-v1", keep_tail=False):
         built, _ = store.build_segment(
-            lm, tok, "tiny-muse", path, content, frame=frame, keep_tail=keep_tail
+            lm, tok, "tiny-mounted", path, content, frame=frame, keep_tail=keep_tail
         )
         return built.segment_id
 
@@ -3049,6 +3078,30 @@ async def test_mounted_chat_second_turn_prefills_only_the_new_tokens(
         mounted = first.cached_tokens
         assert 0 < mounted == cold.cached_tokens
         assert first.prompt_tokens - mounted > 1024
+
+        shared = first.prompt_tokens - len("<assistant>")
+        assert warm.prompt_ids[:shared] == first.prompt_ids[:shared]
+        assert warm.prompt_tokens == cold.prompt_tokens == len(warm.prompt_ids)
+        assert warm.cached_tokens == shared
+        assert cold.forwarded - warm.forwarded == shared - mounted
+        _assert_same_generation(warm, cold)
+
+
+@pytest.mark.parametrize("keep_tail", [False, True])
+async def test_mounted_chat_reuses_kv_past_a_multi_block_inkling_mount(
+    monkeypatch, tmp_path, keep_tail
+):
+    async with _mounted_inkling_chat(monkeypatch, tmp_path) as rig:
+        source = "pub fn salt() -> u32 { SALT } " * 40
+        segments = [rig.segment("a.rs", source, keep_tail=keep_tail)]
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        warm = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        # The mount covers the checkpoints due at the first and sixteenth block.
+        mounted = first.cached_tokens
+        assert 16 * _INKLING_BLOCK < mounted == cold.cached_tokens
+        assert mounted % _INKLING_BLOCK != 0
 
         shared = first.prompt_tokens - len("<assistant>")
         assert warm.prompt_ids[:shared] == first.prompt_ids[:shared]
