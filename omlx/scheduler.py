@@ -12386,9 +12386,11 @@ class Scheduler:
             request.remaining_tokens = request.prompt_token_ids
 
         if mounted_base is not None:
-            if request.cached_tokens <= mounted_base[1]:
+            if request.cached_tokens <= mounted_base[1] or not self._validate_cache(
+                request.prompt_cache
+            ):
                 if request.block_table is not None:
-                    prefix_cache.release_cache(request.request_id)
+                    self._release_paged_cache_for_request(request.request_id)
                     request.block_table = None
                 request.prompt_cache, request.cached_tokens, request.remaining_tokens = (
                     mounted_base
