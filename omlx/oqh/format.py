@@ -76,6 +76,7 @@ TRELLIS_TYPES = frozenset(
         "muse_glimmer",
     }
 )
+A8_TYPES = frozenset({"muse_glimmer", "qwen3_5", "qwen3_5_text"})
 
 
 def block_for(in_dim: int, row_parallel: bool = False) -> int:
@@ -130,6 +131,13 @@ def is_unfinished_build(output) -> bool:
     return not (output / "config.json").exists() and any(
         output.glob("model-*-of-PLACEHOLDER.safetensors")
     )
+
+
+def reads_a8(model_path, model_type) -> bool:
+    """Whether A8 prefill has kernels for a checkpoint's weights: affine ones and
+    the trellis linears of the dense families."""
+    version = checkpoint_version(model_path)
+    return version is None or (version == TRELLIS_VERSION and model_type in A8_TYPES)
 
 
 def is_oqh_checkpoint(model_path) -> bool:
