@@ -1536,6 +1536,7 @@ def _fake_request(rid="req-1"):
     return SimpleNamespace(
         request_id=rid,
         prefill_oom_retries=0,
+        mounted_cache_key=None,
         prompt_token_ids=[1, 2, 3, 4],
         status=None,
         batch_uid="u",

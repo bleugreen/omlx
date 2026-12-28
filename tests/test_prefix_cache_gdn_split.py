@@ -812,7 +812,12 @@ def test_scheduler_exact_split_hit_reprefills_only_last_block():
     scheduler.block_aware_cache.fetch_cache.return_value = (table, [])
     scheduler.block_aware_cache.reconstruct_cache.return_value = ["restored"]
 
-    request = MagicMock(bypass_prefix_cache=False)
+    request = MagicMock(
+            bypass_prefix_cache=False,
+            prompt_cache=None,
+            mounted_cache_key=None,
+            rebuild_mounted_cache=None,
+        )
     request.request_id = "exact-hit"
     request.prompt_token_ids = list(range(12))
     request.prefix_cache_extra_keys = None
@@ -912,7 +917,12 @@ def test_scheduler_restores_system_tail_when_longer_match_has_no_sidecar(tmp_pat
         scheduler.paged_cache_manager = paged
         scheduler.block_aware_cache = prefix
 
-        request = MagicMock(bypass_prefix_cache=False)
+        request = MagicMock(
+            bypass_prefix_cache=False,
+            prompt_cache=None,
+            mounted_cache_key=None,
+            rebuild_mounted_cache=None,
+        )
         request.request_id = "new-context"
         request.prompt_token_ids = conversation + [90, 91]
         request.system_prefix_end = 13
