@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for Inkling 2 NoPE KV segment storage, stitching, and endpoints."""
 
+import asyncio
 import base64
+import contextlib
 import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 from PIL import Image
@@ -44,7 +47,9 @@ from omlx.cache.inkling_segments import (  # noqa: E402
 from omlx.cache.inkling_rht_codec import loop_chain_parents  # noqa: E402
 from omlx.engine.base import BaseEngine  # noqa: E402
 from omlx.engine.batched import BatchedEngine  # noqa: E402
+from omlx.engine_core import AsyncEngineCore, EngineConfig  # noqa: E402
 from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
+from omlx.models.vlm import VLMModelAdapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
 from omlx.patches.inkling2.alora_train import (  # noqa: E402
     CompiledInklingTailStep,
@@ -57,6 +62,11 @@ from omlx.patches.inkling2.alora_train import (  # noqa: E402
 )
 from omlx.patches.inkling2 import differentiable_tail  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, Inkling2TextModel, TextArgs  # noqa: E402
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (  # noqa: E402
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
+from omlx.request import SamplingParams  # noqa: E402
+from omlx.scheduler import SchedulerConfig  # noqa: E402
 
 
 class _TinyInklingTokenizer:
@@ -2365,8 +2375,17 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     ck = captured["chat_kwargs"]
     assert ck["prebuilt_prompt_cache"] is not None
     assert ck["prebuilt_cached_tokens"] > seg.tokens
-    assert ck["skip_cache_store"] is True
-    assert ck["bypass_prefix_cache"] is True
+    assert not ck.get("skip_cache_store")
+    assert not ck.get("bypass_prefix_cache")
+    prefix_text = (
+        "<sys><tools:read_file><system>Be concise.</msg><user>Reference files:\n"
+    )
+    assert ck["mounted_cache_key"] == (
+        "tiny-seg",
+        (seg.segment_id,),
+        "inkling-file-v1",
+        tuple(tok.encode(prefix_text)),
+    )
     assert ck["tools"] is not None and ck["tools"][0]["function"]["name"] == "read_file"
     assert _SENTINEL not in ck["_prepared_prompt"][0]
     assert captured["preflight_remaining"] == ck["prebuilt_remaining_tokens"]
@@ -2389,6 +2408,19 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     sk = captured["stream_kwargs"]
     assert "tools" not in sk
     assert sk["prebuilt_prompt_cache"] is not None
+
+    # An explicit cache opt-out still reaches the engine on the mounted path.
+    resp_off = client.post(
+        "/v1/chat/completions",
+        headers={"X-oMLX-Cache": "off"},
+        json={
+            "model": "tiny-seg",
+            "segments": [seg.segment_id],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp_off.status_code == 200
+    assert captured["chat_kwargs"]["bypass_prefix_cache"] is True
 
     # Missing segment returns 409 before scheduling.
     resp_409 = client.post(
@@ -2807,3 +2839,289 @@ def test_multi_upstream_parallel_check_fetch_hints_and_failover(tmp_path, monkey
     assert out_fo["cached_tokens"] > 0
     assert failover.has_segment(seg_s1.segment_id, "tiny-model")
     assert failover._get_upstream_hint(seg_s1.segment_id) == "http://sp1.test:8010"
+
+
+class _MountedChatTokenizer(_TinyInklingTokenizer):
+    chat_template = "tiny"
+    eos_token_id = 0
+
+    def apply_chat_template(self, messages, add_generation_prompt=False, **kwargs):
+        del kwargs
+        out = "<sys>" + "".join(f"<{m['role']}>{m['content']}</msg>" for m in messages)
+        return out + ("<assistant>" if add_generation_prompt else "")
+
+
+@contextlib.asynccontextmanager
+async def _mounted_muse_chat(monkeypatch, tmp_path):
+    """Serve a tiny sliding + NoPE Muse Glimmer through the real chat route and Scheduler."""
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    mx.random.seed(31)
+    config = TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=4096,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[500000.0, 0],
+    )
+    lm = LanguageModel(config)
+    mx.eval(lm.parameters())
+    tok = _MountedChatTokenizer()
+
+    engine = BatchedEngine("tiny-muse")
+    engine._model = lm
+    engine._tokenizer = tok
+    engine._engine = AsyncEngineCore(
+        VLMModelAdapter(SimpleNamespace(language_model=lm, config=config)),
+        tok,
+        EngineConfig(
+            model_name="tiny-muse",
+            scheduler_config=SchedulerConfig(
+                model_name="tiny-muse", paged_ssd_cache_dir=str(tmp_path / "kv")
+            ),
+        ),
+    )
+    engine._loaded = True
+    scheduler = engine._engine.engine.scheduler
+
+    class _Pool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(
+                engine_type="llm",
+                model_context_length=4096,
+                preserve_thinking_default=False,
+                config_model_type="muse_glimmer",
+            )
+
+        async def get_engine(self, model_id, **kwargs):
+            del model_id, kwargs
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024)
+    monkeypatch.setattr(server._server_state, "engine_pool", _Pool())
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", store)
+    monkeypatch.setattr(server._server_state, "api_key", None)
+    monkeypatch.setattr(server._server_state, "settings_manager", None)
+
+    forwarded: list[int] = []
+    forward = LanguageModel.__call__
+
+    def _counting_forward(self, inputs, *args, **kwargs):
+        forwarded.append(inputs.shape[1])
+        return forward(self, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(LanguageModel, "__call__", _counting_forward)
+
+    admitted = []
+    add_request = scheduler.add_request
+
+    def _recording_add_request(request):
+        admitted.append(request)
+        add_request(request)
+
+    monkeypatch.setattr(scheduler, "add_request", _recording_add_request)
+
+    async def settle():
+        for future in list(scheduler._inflight_store_futures.values()):
+            await asyncio.wrap_future(future)
+
+    async def post(segments, messages, *, stream=False, cache=True, frame=None):
+        body = {
+            "model": "tiny-muse",
+            "segments": segments,
+            "messages": messages,
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "logprobs": True,
+            "stream": stream,
+        }
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        if frame is not None:
+            body["segment_frame"] = frame
+        return await client.post(
+            "/v1/chat/completions",
+            json=body,
+            headers={} if cache else {"X-oMLX-Cache": "off"},
+        )
+
+    async def chat(segments, messages, **kwargs):
+        forwarded.clear()
+        response = await post(segments, messages, **kwargs)
+        assert response.status_code == 200, response.text
+        await settle()
+        if kwargs.get("stream"):
+            chunks = [
+                json.loads(line[len("data: ") :])
+                for line in response.text.splitlines()
+                if line.startswith("data: {")
+            ]
+        else:
+            chunks = [response.json()]
+        usage = next(c["usage"] for c in chunks if c.get("usage"))
+        entries = [
+            entry
+            for c in chunks
+            for choice in c["choices"]
+            if choice.get("logprobs")
+            for entry in choice["logprobs"]["content"]
+        ]
+        return SimpleNamespace(
+            prompt_tokens=usage["prompt_tokens"],
+            cached_tokens=usage["prompt_tokens_details"]["cached_tokens"],
+            tokens=[entry["token"] for entry in entries],
+            logprobs=[entry["logprob"] for entry in entries],
+            forwarded=sum(forwarded),
+            prompt_ids=list(admitted[-1].prompt_token_ids),
+        )
+
+    def segment(path, content, frame="inkling-file-v1"):
+        built, _ = store.build_segment(lm, tok, "tiny-muse", path, content, frame=frame)
+        return built.segment_id
+
+    await engine._engine.engine.start()
+    transport = httpx.ASGITransport(app=server.app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield SimpleNamespace(
+                post=post,
+                chat=chat,
+                segment=segment,
+                settle=settle,
+                engine=engine._engine,
+                scheduler=scheduler,
+            )
+    finally:
+        await engine._engine.stop()
+        engine._engine.engine.close()
+
+
+_MOUNTED_TURN_1 = [{"role": "user", "content": "Explain SALT in detail. " * 50 + "Now."}]
+_MOUNTED_TURN_2 = _MOUNTED_TURN_1 + [
+    {"role": "assistant", "content": "SALT is 7."},
+    {"role": "user", "content": "And who reads it?"},
+]
+
+
+def _assert_same_generation(actual, expected):
+    assert len(actual.tokens) == 4
+    assert actual.tokens == expected.tokens
+    assert actual.logprobs == pytest.approx(expected.logprobs, abs=1e-4)
+
+
+@pytest.mark.parametrize("first_stream", [False, True])
+async def test_mounted_chat_second_turn_prefills_only_the_new_tokens(
+    monkeypatch, tmp_path, first_stream
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        segments = [
+            rig.segment("a.rs", "pub const SALT: u32 = 7;"),
+            rig.segment("b.rs", "pub fn salt() -> u32 { SALT }"),
+        ]
+        first = await rig.chat(segments, _MOUNTED_TURN_1, stream=first_stream)
+        warm = await rig.chat(segments, _MOUNTED_TURN_2, stream=not first_stream)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        # Both misses start from the stitched segments.
+        mounted = first.cached_tokens
+        assert 0 < mounted == cold.cached_tokens
+        assert first.prompt_tokens - mounted > 1024
+
+        shared = first.prompt_tokens - len("<assistant>")
+        assert warm.prompt_ids[:shared] == first.prompt_ids[:shared]
+        assert warm.prompt_tokens == cold.prompt_tokens == len(warm.prompt_ids)
+        assert warm.cached_tokens == shared
+        assert cold.forwarded - warm.forwarded == shared - mounted
+        _assert_same_generation(warm, cold)
+
+
+async def test_mounted_chat_never_reuses_another_mounts_or_plain_kv(monkeypatch, tmp_path):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        a = rig.segment("a.rs", "pub const SALT: u32 = 7;")
+        b = rig.segment("b.rs", "pub const SALT: u32 = 8;")
+        c = rig.segment("c.rs", "pub fn main() { run() } ")
+        framed = [
+            rig.segment("a.rs", "pub const SALT: u32 = 7;", frame="other-frame"),
+            rig.segment("b.rs", "pub const SALT: u32 = 8;", frame="other-frame"),
+        ]
+        seeded = await rig.chat([a, b], _MOUNTED_TURN_1)
+
+        async def plain():
+            output = await rig.engine.generate(
+                prompt=seeded.prompt_ids,
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
+            )
+            await rig.settle()
+            return output.cached_tokens
+
+        # Plain text with the mounted prompt's exact token IDs, placeholders included.
+        assert await plain() == 0
+        assert await plain() > seeded.cached_tokens
+
+        for segments, frame in (([b, a], None), (framed, "other-frame"), ([a, c], None)):
+            other = await rig.chat(segments, _MOUNTED_TURN_1, frame=frame)
+            assert other.prompt_ids == seeded.prompt_ids
+            assert other.cached_tokens == seeded.cached_tokens
+            reference = await rig.chat(segments, _MOUNTED_TURN_1, frame=frame, cache=False)
+            _assert_same_generation(other, reference)
+        # Only the last mount holds different content, so the comparison can see wrong KV.
+        assert other.logprobs != pytest.approx(seeded.logprobs, abs=1e-3)
+
+        repeated = await rig.chat([a, b], _MOUNTED_TURN_1)
+        assert repeated.cached_tokens > seeded.cached_tokens
+        _assert_same_generation(repeated, seeded)
+
+
+@pytest.mark.parametrize("lost", ["index", "payload"])
+async def test_mounted_chat_restitches_after_its_conversation_kv_is_lost(
+    monkeypatch, tmp_path, lost
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        segments = [rig.segment("a.rs", "pub const SALT: u32 = 7;")]
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        reused = await rig.chat(segments, _MOUNTED_TURN_1)
+        assert reused.cached_tokens > first.cached_tokens
+
+        if lost == "index":
+            rig.scheduler.block_aware_cache.clear()
+        rig.scheduler.paged_ssd_cache_manager.clear()
+
+        fallback = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert fallback.cached_tokens == cold.cached_tokens == first.cached_tokens
+        assert fallback.forwarded == cold.forwarded
+        _assert_same_generation(fallback, cold)
+
+        # The fallback turn repopulates the conversation.
+        again = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert again.cached_tokens > first.prompt_tokens
+        _assert_same_generation(again, cold)
+
+        # A warm conversation does not hide a segment the store no longer has.
+        monkeypatch.setattr(
+            server._server_state,
+            "inkling_segment_store",
+            InklingSegmentStore(max_bytes=16 * 1024 * 1024),
+        )
+        response = await rig.post(segments, _MOUNTED_TURN_2)
+        assert response.status_code == 409
+        assert response.json() == {"missing": segments}
