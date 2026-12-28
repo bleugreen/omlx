@@ -3091,6 +3091,58 @@ async def test_mounted_chat_never_reuses_another_mounts_or_plain_kv(monkeypatch,
         _assert_same_generation(repeated, seeded)
 
 
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize(
+    "error, during_decode",
+    [
+        (TypeError("'NoneType' object is not subscriptable"), True),
+        (OverflowError("__next_prime overflow"), True),
+        (RuntimeError("Memory limit exceeded during prefill"), False),
+    ],
+    ids=["cache_corruption", "generation_overflow", "prefill_memory"],
+)
+async def test_mounted_chat_remounts_segments_after_scheduler_recovery(
+    monkeypatch, tmp_path, error, during_decode, cache
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+        segments = [
+            rig.segment("a.rs", "pub const SALT: u32 = 7;"),
+            rig.segment("b.rs", "pub fn salt() -> u32 { SALT }"),
+        ]
+        forward = LanguageModel.__call__
+        forwarded: list[int] = []
+        pending: list[Exception] = []
+
+        def _failing_forward(self, inputs, *args, **kwargs):
+            decoding = inputs.shape[1] == 1 and len(forwarded) > 1024
+            forwarded.extend(inputs[0].tolist())
+            output = forward(self, inputs, *args, **kwargs)
+            if pending and decoding == during_decode:
+                forwarded.clear()
+                raise pending.pop()
+            return output
+
+        monkeypatch.setattr(LanguageModel, "__call__", _failing_forward)
+
+        expected = await rig.chat(segments, _MOUNTED_TURN_1, cache=False)
+        expected_forwarded = list(forwarded)
+        mounted = expected.cached_tokens
+        placeholder = 0
+        assert placeholder in expected.prompt_ids[:mounted]
+        assert placeholder not in expected_forwarded
+
+        forwarded.clear()
+        pending.append(error)
+        recovered = await rig.chat(segments, _MOUNTED_TURN_1, cache=cache)
+
+        assert not pending
+        assert forwarded == expected_forwarded
+        assert recovered.cached_tokens == mounted
+        _assert_same_generation(recovered, expected)
+
+
 @pytest.mark.parametrize("lost", ["index", "payload"])
 async def test_mounted_chat_restitches_after_its_conversation_kv_is_lost(
     monkeypatch, tmp_path, lost
