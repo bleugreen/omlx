@@ -49,7 +49,13 @@ from .exceptions import (
 )
 from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
-from .request import Request, RequestOutput, SamplingParams
+from .request import (
+    MountCacheBuilder,
+    MountedCacheKey,
+    Request,
+    RequestOutput,
+    SamplingParams,
+)
 from .scheduler import Scheduler, SchedulerConfig, _sync_and_clear_cache
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
@@ -824,6 +830,8 @@ class EngineCore:
         prebuilt_prompt_cache: Optional[List[Any]] = None,
         prebuilt_cached_tokens: int = 0,
         prebuilt_remaining_tokens: Optional[List[int]] = None,
+        mounted_cache_key: MountedCacheKey | None = None,
+        rebuild_mounted_cache: MountCacheBuilder | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -851,12 +859,15 @@ class EngineCore:
             sampling_params = SamplingParams()
 
         has_prebuilt = prebuilt_prompt_cache is not None
+        unkeyed_prebuilt = has_prebuilt and mounted_cache_key is None
         request = Request(
             request_id=request_id,
             prompt=prompt,
             sampling_params=sampling_params,
             tools=tools,
             adapter=adapter,
+            mounted_cache_key=mounted_cache_key,
+            rebuild_mounted_cache=rebuild_mounted_cache,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,
@@ -864,8 +875,8 @@ class EngineCore:
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
-            skip_cache_store=True if has_prebuilt else skip_cache_store,
-            bypass_prefix_cache=True if has_prebuilt else bypass_prefix_cache,
+            skip_cache_store=unkeyed_prebuilt or skip_cache_store,
+            bypass_prefix_cache=unkeyed_prebuilt or bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,
@@ -873,6 +884,8 @@ class EngineCore:
         if has_prebuilt:
             request.prompt_cache = prebuilt_prompt_cache
             request.cached_tokens = max(0, int(prebuilt_cached_tokens))
+            if mounted_cache_key is not None:
+                request.mounted_base_tokens = request.cached_tokens
             request.packed_prefill_excluded = True
             if prebuilt_remaining_tokens is not None:
                 request.remaining_tokens = list(prebuilt_remaining_tokens)

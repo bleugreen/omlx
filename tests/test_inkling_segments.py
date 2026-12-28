@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for Inkling 2 NoPE KV segment storage, stitching, and endpoints."""
 
+import asyncio
 import base64
+import contextlib
 import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 from PIL import Image
@@ -44,7 +47,9 @@ from omlx.cache.inkling_segments import (  # noqa: E402
 from omlx.cache.inkling_rht_codec import loop_chain_parents  # noqa: E402
 from omlx.engine.base import BaseEngine  # noqa: E402
 from omlx.engine.batched import BatchedEngine  # noqa: E402
+from omlx.engine_core import AsyncEngineCore, EngineConfig  # noqa: E402
 from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
+from omlx.models.vlm import VLMModelAdapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
 from omlx.patches.inkling2.alora_train import (  # noqa: E402
     CompiledInklingTailStep,
@@ -57,6 +62,12 @@ from omlx.patches.inkling2.alora_train import (  # noqa: E402
 )
 from omlx.patches.inkling2 import differentiable_tail  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, Inkling2TextModel, TextArgs  # noqa: E402
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (  # noqa: E402
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
+from omlx.request import SamplingParams  # noqa: E402
+from omlx.scheduler import Scheduler, SchedulerConfig  # noqa: E402
+from tests.test_inkling_vlm_mtp import _TINY_PLAIN, _inkling2_tiny  # noqa: E402
 
 
 class _TinyInklingTokenizer:
@@ -204,7 +215,7 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert exc.value.missing == ["deadbeef"]
 
     # Default one-pass zero-separator mount with replay_tokens=0 mounts all segment KVs directly.
-    cache_notail, reprefill, total_tok, reused_tok = store.assemble_cache(
+    cache_notail, reprefill, total_tok, reused_tok, used_notail = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2.segment_id]
     )
     assert reprefill == []
@@ -219,21 +230,22 @@ def test_segment_stitch_assembly_and_batched_decisions():
     assert cache_notail[2].cache[inkling_cache.VALUES] is not None
 
     # One-pass mount with explicit replay_tokens trims and returns exact replay ids.
-    cache_rep, reprefill_rep, total_rep, reused_rep = store.assemble_cache(
+    cache_rep, reprefill_rep, total_rep, reused_rep, _ = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2.segment_id], replay_tokens=4
     )
     assert len(reprefill_rep) == 4
     assert cache_rep[0].offset == total_rep - 4 == reused_rep
 
     # Single-file mount with keep_tail=True skips re-prefill.
-    cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1 = store.assemble_cache(
+    cache_tail1, reprefill_tail1, total_tok_tail1, reused_tail1, used_tail1 = store.assemble_cache(
         model, tok, "inkling-test", [s2_tail.segment_id]
     )
+    assert (used_notail, used_tail1) == (False, True)
     assert reprefill_tail1 == []
     assert cache_tail1[0].offset == total_tok_tail1 == reused_tail1
 
     # Opt-in legacy serial-separator path still preserves KVLink separators and trailing_tokens trim.
-    _, reprefill_trimmed, _, _ = store.assemble_cache(
+    _, reprefill_trimmed, _, _, _ = store.assemble_cache(
         model,
         tok,
         "inkling-test",
@@ -243,7 +255,7 @@ def test_segment_stitch_assembly_and_batched_decisions():
     )
     assert reprefill_trimmed == []
 
-    cache_tail2, reprefill_tail2, total_tok_tail2, reused_tail2 = store.assemble_cache(
+    cache_tail2, reprefill_tail2, total_tok_tail2, reused_tail2, _ = store.assemble_cache(
         model, tok, "inkling-test", [s1.segment_id, s2_tail.segment_id], separators=True
     )
     assert len(reprefill_tail2) > 0
@@ -1045,8 +1057,8 @@ def test_inkling_segment_codec_versioning_and_kivi2_roundtrip(tmp_path):
     got_a4 = reloaded.get(seg_a4.segment_id)
     assert got_k2 is not None and got_k2.codec == CODEC_KIVI2_G64_SINK16
     assert got_a4 is not None and got_a4.codec == CODEC_AFFINE4_G64
-    c_k2, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_k2.segment_id])
-    c_a4, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_a4.segment_id])
+    c_k2, _, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_k2.segment_id])
+    c_a4, _, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-test", [seg_a4.segment_id])
     assert c_k2[0].offset == c_a4[0].offset
 
     # Unknown future codec headers are rejected safely as misses.
@@ -1337,15 +1349,15 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
         [s1_ch.segment_id, s2_ch.segment_id],
         [s1_mid.segment_id, s2_mid.segment_id],
     ):
-        c0, rep0, tot0, reused0 = reloaded.assemble_cache(model, tok, "inkling-loop", sids)
+        c0, rep0, tot0, reused0, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids)
         assert rep0 == [] and tot0 == reused0 == sink_len + s1_rht.tokens + s2_rht.tokens
         assert c0[global_indices[0]].keys.shape == (1, 1, tot0, 128)
         assert mx.array_equal(c0[global_indices[0]].keys[:, :, :sink_len, :], sink_cache[global_indices[0]].keys[:, :, :sink_len, :]).item()
 
-        c4, rep4, tot4, reused4 = reloaded.assemble_cache(model, tok, "inkling-loop", sids, replay_tokens=4)
+        c4, rep4, tot4, reused4, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, replay_tokens=4)
         assert len(rep4) == 4 and reused4 == tot4 - 4
 
-        cs, reps, _, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, separators=True)
+        cs, reps, _, _, _ = reloaded.assemble_cache(model, tok, "inkling-loop", sids, separators=True)
         assert len(reps) > 0 and cs[global_indices[0]].offset > sink_len
 
     # Verify direct-to-dest multi-segment unpack is bit-exact against single-segment unpack + concat!
@@ -1355,7 +1367,7 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
         ([reloaded.get(s1_rht.segment_id), reloaded.get(s2_rht.segment_id)], CODEC_RHT_LM_K3V2),
         ([reloaded.get(s1_mid.segment_id), reloaded.get(s2_mid.segment_id)], CODEC_MIDLOOP_K322_V2),
     ):
-        c_dir, _, _, _ = reloaded.assemble_cache(
+        c_dir, _, _, _, _ = reloaded.assemble_cache(
             model, tok, "inkling-loop", [seg_pair[0].segment_id, seg_pair[1].segment_id], replay_tokens=4
         )
         p_map = loop_chain_parents(model, global_indices, codec=codec_name)
@@ -1409,7 +1421,7 @@ def test_rht_lm_k3v2_and_chainloop_codecs_metal_roundtrip_and_trainer(tmp_path):
             assert mx.array_equal(mounted_dir[gi][1], v_ref).item()
 
     # Mixed-codec mount (affine4 + midloop_k322_v2) falls back cleanly.
-    c_mix, rep_mix, tot_mix, _ = reloaded.assemble_cache(
+    c_mix, rep_mix, tot_mix, _, _ = reloaded.assemble_cache(
         model, tok, "inkling-loop", [s1_a4.segment_id, s2_mid.segment_id]
     )
     assert rep_mix == [] and c_mix[global_indices[0]].offset == tot_mix
@@ -2206,13 +2218,13 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     # Verify custom_sink_ids mounts system+tools prefix ahead of pre-packed segments
     # and caches the custom sink across turns without re-packing seg.
     custom_ids = tok.encode("<sys><tools:read_file><user>Reference files:\n")
-    cache1, _, total1, reused1 = store.assemble_cache(
+    cache1, _, total1, reused1, _ = store.assemble_cache(
         model, tok, "tiny-seg", [seg.segment_id], custom_sink_ids=custom_ids
     )
     assert reused1 == len(custom_ids) + seg.tokens == total1
     assert cache1[0].offset == reused1
     assert len(store._custom_sinks) == 1
-    cache2, _, _, reused2 = store.assemble_cache(
+    cache2, _, _, reused2, _ = store.assemble_cache(
         model, tok, "tiny-seg", [seg.segment_id], custom_sink_ids=custom_ids
     )
     assert reused2 == reused1 and len(store._custom_sinks) == 1
@@ -2365,8 +2377,18 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     ck = captured["chat_kwargs"]
     assert ck["prebuilt_prompt_cache"] is not None
     assert ck["prebuilt_cached_tokens"] > seg.tokens
-    assert ck["skip_cache_store"] is True
-    assert ck["bypass_prefix_cache"] is True
+    assert not ck.get("skip_cache_store")
+    assert not ck.get("bypass_prefix_cache")
+    prefix_text = (
+        "<sys><tools:read_file><system>Be concise.</msg><user>Reference files:\n"
+    )
+    assert ck["mounted_cache_key"] == (
+        "tiny-seg",
+        (seg.segment_id,),
+        "inkling-file-v1",
+        tuple(tok.encode(prefix_text)),
+        False,
+    )
     assert ck["tools"] is not None and ck["tools"][0]["function"]["name"] == "read_file"
     assert _SENTINEL not in ck["_prepared_prompt"][0]
     assert captured["preflight_remaining"] == ck["prebuilt_remaining_tokens"]
@@ -2389,6 +2411,19 @@ def test_mounted_chat_routes_through_scheduler_with_tools_and_custom_system(
     sk = captured["stream_kwargs"]
     assert "tools" not in sk
     assert sk["prebuilt_prompt_cache"] is not None
+
+    # An explicit cache opt-out still reaches the engine on the mounted path.
+    resp_off = client.post(
+        "/v1/chat/completions",
+        headers={"X-oMLX-Cache": "off"},
+        json={
+            "model": "tiny-seg",
+            "segments": [seg.segment_id],
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert resp_off.status_code == 200
+    assert captured["chat_kwargs"]["bypass_prefix_cache"] is True
 
     # Missing segment returns 409 before scheduling.
     resp_409 = client.post(
@@ -2807,3 +2842,468 @@ def test_multi_upstream_parallel_check_fetch_hints_and_failover(tmp_path, monkey
     assert out_fo["cached_tokens"] > 0
     assert failover.has_segment(seg_s1.segment_id, "tiny-model")
     assert failover._get_upstream_hint(seg_s1.segment_id) == "http://sp1.test:8010"
+
+
+class _MountedChatTokenizer(_TinyInklingTokenizer):
+    chat_template = "tiny"
+    eos_token_id = 0
+
+    def apply_chat_template(self, messages, add_generation_prompt=False, **kwargs):
+        del kwargs
+        out = "<sys>" + "".join(f"<{m['role']}>{m['content']}</msg>" for m in messages)
+        return out + ("<assistant>" if add_generation_prompt else "")
+
+
+def _mounted_muse_chat(monkeypatch, tmp_path):
+    """Serve a tiny sliding + NoPE Muse Glimmer through the real chat route and Scheduler."""
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    mx.random.seed(31)
+    config = TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=4096,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[500000.0, 0],
+    )
+    lm = LanguageModel(config)
+    mx.eval(lm.parameters())
+    adapter = VLMModelAdapter(SimpleNamespace(language_model=lm, config=config))
+    return _mounted_chat(monkeypatch, tmp_path, lm, adapter, "muse_glimmer")
+
+
+_INKLING_BLOCK = 64
+
+
+def _mounted_inkling_chat(monkeypatch, tmp_path):
+    """Serve a tiny Inkling 2, whose sliding ArraysCache state lives in sidecars."""
+    monkeypatch.setattr(Scheduler, "_ARRAYS_CACHE_BLOCK_SIZE", _INKLING_BLOCK)
+    model = _inkling2_tiny(**_TINY_PLAIN, head_dim=64, swa_head_dim=64)
+    mx.eval(model.parameters())
+    return _mounted_chat(
+        monkeypatch,
+        tmp_path,
+        model,
+        model,
+        "inkling2",
+        paged_cache_block_size=_INKLING_BLOCK,
+        prefill_step_size=_INKLING_BLOCK,
+        gdn_ssd_split_enabled=True,
+    )
+
+
+@contextlib.asynccontextmanager
+async def _mounted_chat(
+    monkeypatch, tmp_path, lm, served_model, config_model_type, **scheduler_options
+):
+    tok = _MountedChatTokenizer()
+    engine = BatchedEngine("tiny-mounted")
+    engine._model = lm
+    engine._tokenizer = tok
+    engine._engine = AsyncEngineCore(
+        served_model,
+        tok,
+        EngineConfig(
+            model_name="tiny-mounted",
+            scheduler_config=SchedulerConfig(
+                model_name="tiny-mounted",
+                paged_ssd_cache_dir=str(tmp_path / "kv"),
+                **scheduler_options,
+            ),
+        ),
+    )
+    engine._loaded = True
+    scheduler = engine._engine.engine.scheduler
+
+    class _Pool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(
+                engine_type="llm",
+                model_context_length=4096,
+                preserve_thinking_default=False,
+                config_model_type=config_model_type,
+            )
+
+        async def get_engine(self, model_id, **kwargs):
+            del model_id, kwargs
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024)
+    monkeypatch.setattr(server._server_state, "engine_pool", _Pool())
+    monkeypatch.setattr(server._server_state, "inkling_segment_store", store)
+    monkeypatch.setattr(server._server_state, "api_key", None)
+    monkeypatch.setattr(server._server_state, "settings_manager", None)
+
+    forwarded: list[int] = []
+    forward = type(lm).__call__
+
+    def _counting_forward(self, inputs, *args, **kwargs):
+        forwarded.append(inputs.shape[1])
+        return forward(self, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(type(lm), "__call__", _counting_forward)
+
+    admitted = []
+    add_request = scheduler.add_request
+
+    def _recording_add_request(request):
+        admitted.append(request)
+        add_request(request)
+
+    monkeypatch.setattr(scheduler, "add_request", _recording_add_request)
+
+    async def settle():
+        for future in list(scheduler._inflight_store_futures.values()):
+            await asyncio.wrap_future(future)
+
+    async def post(segments, messages, *, stream=False, cache=True, frame=None):
+        body = {
+            "model": "tiny-mounted",
+            "segments": segments,
+            "messages": messages,
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "logprobs": True,
+            "stream": stream,
+        }
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        if frame is not None:
+            body["segment_frame"] = frame
+        return await client.post(
+            "/v1/chat/completions",
+            json=body,
+            headers={} if cache else {"X-oMLX-Cache": "off"},
+        )
+
+    async def chat(segments, messages, **kwargs):
+        forwarded.clear()
+        response = await post(segments, messages, **kwargs)
+        assert response.status_code == 200, response.text
+        await settle()
+        if kwargs.get("stream"):
+            chunks = [
+                json.loads(line[len("data: ") :])
+                for line in response.text.splitlines()
+                if line.startswith("data: {")
+            ]
+        else:
+            chunks = [response.json()]
+        usage = next(c["usage"] for c in chunks if c.get("usage"))
+        entries = [
+            entry
+            for c in chunks
+            for choice in c["choices"]
+            if choice.get("logprobs")
+            for entry in choice["logprobs"]["content"]
+        ]
+        return SimpleNamespace(
+            prompt_tokens=usage["prompt_tokens"],
+            cached_tokens=usage["prompt_tokens_details"]["cached_tokens"],
+            tokens=[entry["token"] for entry in entries],
+            logprobs=[entry["logprob"] for entry in entries],
+            forwarded=sum(forwarded),
+            prompt_ids=list(admitted[-1].prompt_token_ids),
+        )
+
+    def segment(path, content, frame="inkling-file-v1", keep_tail=False):
+        built, _ = store.build_segment(
+            lm, tok, "tiny-mounted", path, content, frame=frame, keep_tail=keep_tail
+        )
+        return built.segment_id
+
+    await engine._engine.engine.start()
+    transport = httpx.ASGITransport(app=server.app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield SimpleNamespace(
+                post=post,
+                chat=chat,
+                segment=segment,
+                settle=settle,
+                engine=engine._engine,
+                scheduler=scheduler,
+            )
+    finally:
+        await engine._engine.stop()
+        engine._engine.engine.close()
+
+
+_MOUNTED_TURN_1 = [{"role": "user", "content": "Explain SALT in detail. " * 50 + "Now."}]
+_MOUNTED_TURN_2 = _MOUNTED_TURN_1 + [
+    {"role": "assistant", "content": "SALT is 7."},
+    {"role": "user", "content": "And who reads it?"},
+]
+
+
+def _assert_same_generation(actual, expected):
+    assert len(actual.tokens) == 4
+    assert actual.tokens == expected.tokens
+    assert actual.logprobs == pytest.approx(expected.logprobs, abs=1e-4)
+
+
+@pytest.mark.parametrize("first_stream", [False, True])
+async def test_mounted_chat_second_turn_prefills_only_the_new_tokens(
+    monkeypatch, tmp_path, first_stream
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        segments = [
+            rig.segment("a.rs", "pub const SALT: u32 = 7;"),
+            rig.segment("b.rs", "pub fn salt() -> u32 { SALT }"),
+        ]
+        first = await rig.chat(segments, _MOUNTED_TURN_1, stream=first_stream)
+        warm = await rig.chat(segments, _MOUNTED_TURN_2, stream=not first_stream)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        # Both misses start from the stitched segments.
+        mounted = first.cached_tokens
+        assert 0 < mounted == cold.cached_tokens
+        assert first.prompt_tokens - mounted > 1024
+
+        shared = first.prompt_tokens - len("<assistant>")
+        assert warm.prompt_ids[:shared] == first.prompt_ids[:shared]
+        assert warm.prompt_tokens == cold.prompt_tokens == len(warm.prompt_ids)
+        assert warm.cached_tokens == shared
+        assert cold.forwarded - warm.forwarded == shared - mounted
+        _assert_same_generation(warm, cold)
+
+
+@pytest.mark.parametrize("keep_tail", [False, True])
+async def test_mounted_chat_reuses_kv_past_a_multi_block_inkling_mount(
+    monkeypatch, tmp_path, keep_tail
+):
+    async with _mounted_inkling_chat(monkeypatch, tmp_path) as rig:
+        source = "pub fn salt() -> u32 { SALT } " * 40
+        segments = [rig.segment("a.rs", source, keep_tail=keep_tail)]
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        warm = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        # The mount covers the checkpoints due at the first and sixteenth block.
+        mounted = first.cached_tokens
+        assert 16 * _INKLING_BLOCK < mounted == cold.cached_tokens
+        assert mounted % _INKLING_BLOCK != 0
+
+        shared = first.prompt_tokens - len("<assistant>")
+        assert warm.prompt_ids[:shared] == first.prompt_ids[:shared]
+        assert warm.prompt_tokens == cold.prompt_tokens == len(warm.prompt_ids)
+        assert warm.cached_tokens == shared
+        assert cold.forwarded - warm.forwarded == shared - mounted
+        _assert_same_generation(warm, cold)
+
+
+async def test_mounted_inkling_chat_restitches_without_a_suffix_checkpoint(
+    monkeypatch, tmp_path
+):
+    async with _mounted_inkling_chat(monkeypatch, tmp_path) as rig:
+        segments = [rig.segment("a.rs", "pub fn salt() -> u32 { SALT } " * 40)]
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        sidecars = list((tmp_path / "kv").glob("**/_gdn_sidecars/**/*.safetensors"))
+        assert sidecars
+        for sidecar in sidecars:
+            sidecar.unlink()
+
+        fallback = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert fallback.cached_tokens == cold.cached_tokens == first.cached_tokens
+        assert fallback.forwarded == cold.forwarded
+        _assert_same_generation(fallback, cold)
+
+
+async def test_mounted_chat_never_reuses_another_mounts_or_plain_kv(monkeypatch, tmp_path):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        a = rig.segment("a.rs", "pub const SALT: u32 = 7;")
+        b = rig.segment("b.rs", "pub const SALT: u32 = 8;")
+        c = rig.segment("c.rs", "pub fn main() { run() } ")
+        framed = [
+            rig.segment("a.rs", "pub const SALT: u32 = 7;", frame="other-frame"),
+            rig.segment("b.rs", "pub const SALT: u32 = 8;", frame="other-frame"),
+        ]
+        seeded = await rig.chat([a, b], _MOUNTED_TURN_1)
+
+        async def plain():
+            output = await rig.engine.generate(
+                prompt=seeded.prompt_ids,
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
+            )
+            await rig.settle()
+            return output.cached_tokens
+
+        # Plain text with the mounted prompt's exact token IDs, placeholders included.
+        assert await plain() == 0
+        assert await plain() > seeded.cached_tokens
+
+        for segments, frame in (([b, a], None), (framed, "other-frame"), ([a, c], None)):
+            other = await rig.chat(segments, _MOUNTED_TURN_1, frame=frame)
+            assert other.prompt_ids == seeded.prompt_ids
+            assert other.cached_tokens == seeded.cached_tokens
+            reference = await rig.chat(segments, _MOUNTED_TURN_1, frame=frame, cache=False)
+            _assert_same_generation(other, reference)
+        # Only the last mount holds different content, so the comparison can see wrong KV.
+        assert other.logprobs != pytest.approx(seeded.logprobs, abs=1e-3)
+
+        repeated = await rig.chat([a, b], _MOUNTED_TURN_1)
+        assert repeated.cached_tokens > seeded.cached_tokens
+        _assert_same_generation(repeated, seeded)
+
+
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize(
+    "error, during_decode",
+    [
+        (TypeError("'NoneType' object is not subscriptable"), True),
+        (OverflowError("__next_prime overflow"), True),
+        (RuntimeError("Memory limit exceeded during prefill"), False),
+    ],
+    ids=["cache_corruption", "generation_overflow", "prefill_memory"],
+)
+async def test_mounted_chat_remounts_segments_after_scheduler_recovery(
+    monkeypatch, tmp_path, error, during_decode, cache
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+        segments = [
+            rig.segment("a.rs", "pub const SALT: u32 = 7;"),
+            rig.segment("b.rs", "pub fn salt() -> u32 { SALT }"),
+        ]
+        forward = LanguageModel.__call__
+        forwarded: list[int] = []
+        pending: list[Exception] = []
+
+        def _failing_forward(self, inputs, *args, **kwargs):
+            decoding = inputs.shape[1] == 1 and len(forwarded) > 1024
+            forwarded.extend(inputs[0].tolist())
+            output = forward(self, inputs, *args, **kwargs)
+            if pending and decoding == during_decode:
+                forwarded.clear()
+                raise pending.pop()
+            return output
+
+        monkeypatch.setattr(LanguageModel, "__call__", _failing_forward)
+
+        expected = await rig.chat(segments, _MOUNTED_TURN_1, cache=False)
+        expected_forwarded = list(forwarded)
+        mounted = expected.cached_tokens
+        placeholder = 0
+        assert placeholder in expected.prompt_ids[:mounted]
+        assert placeholder not in expected_forwarded
+
+        forwarded.clear()
+        pending.append(error)
+        recovered = await rig.chat(segments, _MOUNTED_TURN_1, cache=cache)
+
+        assert not pending
+        assert forwarded == expected_forwarded
+        assert recovered.cached_tokens == mounted
+        _assert_same_generation(recovered, expected)
+
+
+async def test_mounted_chat_never_reuses_kv_from_before_a_tail_upgrade(
+    monkeypatch, tmp_path
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        source = ("a.rs", "pub const SALT: u32 = 7;")
+        segments = [rig.segment(*source)]
+        tailless = await rig.chat(segments, _MOUNTED_TURN_1)
+        tailless_cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        assert [rig.segment(*source, keep_tail=True)] == segments
+        upgraded = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert upgraded.prompt_ids == cold.prompt_ids == tailless_cold.prompt_ids
+        assert upgraded.cached_tokens == cold.cached_tokens == tailless.cached_tokens
+        _assert_same_generation(upgraded, cold)
+        # The two stitches generate differently, so the comparison can see wrong KV.
+        assert cold.logprobs != pytest.approx(tailless_cold.logprobs, abs=1e-4)
+
+        warm = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert warm.cached_tokens > tailless.prompt_tokens
+        _assert_same_generation(warm, cold)
+
+
+async def test_mounted_chat_recovery_rekeys_a_segment_that_gained_its_tail(
+    monkeypatch, tmp_path
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+        source = ("a.rs", "pub const SALT: u32 = 7;")
+        segments = [rig.segment(*source)]
+        tailless = await rig.chat(segments, _MOUNTED_TURN_1)
+
+        forward = LanguageModel.__call__
+        pending = [RuntimeError("Memory limit exceeded during prefill")]
+
+        def _upgrade_then_fail(self, inputs, *args, **kwargs):
+            if pending:
+                error = pending.pop()
+                assert [rig.segment(*source, keep_tail=True)] == segments
+                raise error
+            return forward(self, inputs, *args, **kwargs)
+
+        monkeypatch.setattr(LanguageModel, "__call__", _upgrade_then_fail)
+        recovered = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert not pending
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert recovered.cached_tokens == cold.cached_tokens == tailless.cached_tokens
+        _assert_same_generation(recovered, cold)
+
+        warm = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert warm.cached_tokens > tailless.prompt_tokens
+        _assert_same_generation(warm, cold)
+
+
+@pytest.mark.parametrize("lost", ["index", "payload"])
+async def test_mounted_chat_restitches_after_its_conversation_kv_is_lost(
+    monkeypatch, tmp_path, lost
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        segments = [rig.segment("a.rs", "pub const SALT: u32 = 7;")]
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        reused = await rig.chat(segments, _MOUNTED_TURN_1)
+        assert reused.cached_tokens > first.cached_tokens
+
+        if lost == "index":
+            rig.scheduler.block_aware_cache.clear()
+        rig.scheduler.paged_ssd_cache_manager.clear()
+
+        fallback = await rig.chat(segments, _MOUNTED_TURN_2)
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+        assert fallback.cached_tokens == cold.cached_tokens == first.cached_tokens
+        assert fallback.forwarded == cold.forwarded
+        _assert_same_generation(fallback, cold)
+
+        # The fallback turn repopulates the conversation.
+        again = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert again.cached_tokens > first.prompt_tokens
+        _assert_same_generation(again, cold)
+
+        # A warm conversation does not hide a segment the store no longer has.
+        monkeypatch.setattr(
+            server._server_state,
+            "inkling_segment_store",
+            InklingSegmentStore(max_bytes=16 * 1024 * 1024),
+        )
+        response = await rig.post(segments, _MOUNTED_TURN_2)
+        assert response.status_code == 409
+        assert response.json() == {"missing": segments}

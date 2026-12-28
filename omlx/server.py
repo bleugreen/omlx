@@ -6169,7 +6169,16 @@ async def create_chat_completion(
             tail_ids = list(
                 engine.tokenizer.encode(tail_text, add_special_tokens=False)
             )
-            store = get_segment_store()
+            rebuild_mounted_cache = partial(
+                get_segment_store().assemble_cache,
+                segment_model,
+                engine.tokenizer,
+                resolved_model,
+                segment_ids,
+                frame=request.segment_frame,
+                trailing_tokens=len(tail_ids),
+                custom_sink_ids=prefix_ids,
+            )
             loop = asyncio.get_running_loop()
             try:
                 (
@@ -6177,17 +6186,9 @@ async def create_chat_completion(
                     reprefill_ids,
                     _mounted_total,
                     reused_tokens,
+                    used_tail,
                 ) = await loop.run_in_executor(
-                    get_mlx_executor(),
-                    lambda: store.assemble_cache(
-                        segment_model,
-                        engine.tokenizer,
-                        resolved_model,
-                        segment_ids,
-                        frame=request.segment_frame,
-                        trailing_tokens=len(tail_ids),
-                        custom_sink_ids=prefix_ids,
-                    ),
+                    get_mlx_executor(), rebuild_mounted_cache
                 )
             except SegmentMissingError as e:
                 await lease.release()
@@ -6214,8 +6215,14 @@ async def create_chat_completion(
                 "prebuilt_prompt_cache": mounted_cache,
                 "prebuilt_cached_tokens": reused_tokens,
                 "prebuilt_remaining_tokens": remaining_tokens,
-                "skip_cache_store": True,
-                "bypass_prefix_cache": True,
+                "rebuild_mounted_cache": rebuild_mounted_cache,
+                "mounted_cache_key": (
+                    resolved_model,
+                    tuple(segment_ids),
+                    request.segment_frame,
+                    tuple(prefix_ids),
+                    used_tail,
+                ),
             }
 
         validate_context_window(num_prompt_tokens, request.model)

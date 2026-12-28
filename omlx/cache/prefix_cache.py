@@ -1228,6 +1228,10 @@ class BlockAwarePrefixCache(CacheManager):
             else 1
         )
 
+        mounted_base_tokens = getattr(boundary_snapshots, "mounted_base_tokens", 0)
+        if split_gdn_layout and len(tokens) <= mounted_base_tokens:
+            return None
+
         # Get or create block table
         block_table = self.paged_cache.get_block_table(request_id)
         if not block_table:
@@ -1414,8 +1418,12 @@ class BlockAwarePrefixCache(CacheManager):
                 or global_block_idx == 0
                 or (checkpoint_stride > 1 and (global_block_idx + 1) % checkpoint_stride == 0)
             )
-            need_split_gdn_checkpoint = _should_commit_split_gdn_checkpoint(
-                global_block_idx, is_last_block, checkpoint_stride
+            # A stitched mount has sliceable KV, but no interior recurrent states.
+            need_split_gdn_checkpoint = (
+                global_end > mounted_base_tokens
+                and _should_commit_split_gdn_checkpoint(
+                    global_block_idx, is_last_block, checkpoint_stride
+                )
             )
             has_boundary_snapshot = (
                 boundary_snapshots is not None and global_end in boundary_snapshots

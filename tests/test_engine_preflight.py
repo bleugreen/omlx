@@ -942,7 +942,7 @@ def test_scheduler_add_request_cleans_block_table_on_rejection(monkeypatch):
     req.block_table = MagicMock()
     req.prompt = [1, 2, 3]
     req.prompt_token_ids = [1, 2, 3]
-    req.vlm_extra_keys_for_cache = None
+    req.prefix_cache_extra_keys = None
     req.vlm_extra_key_token_start_for_cache = None
     req.vlm_extra_key_ranges_for_cache = None
     # Disable prefix-cache fetch so we don't go through the full lookup.

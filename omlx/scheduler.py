@@ -63,6 +63,7 @@ from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
+from .cache.kv_segments import SegmentMissingError
 from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
@@ -743,7 +744,7 @@ class _CacheKeys(NamedTuple):
 
 def _cache_keys(request: Request) -> _CacheKeys:
     return _CacheKeys(
-        request.vlm_extra_keys_for_cache,
+        request.prefix_cache_extra_keys,
         request.vlm_extra_key_token_start_for_cache,
         request.vlm_extra_key_ranges_for_cache,
     )
@@ -2601,6 +2602,7 @@ class _BoundarySnapshotProvider:
         in_memory_snapshots: dict[int, Any],
         paged_ssd_manager: Any | None = None,
         tail_terminal_token_count: int | None = None,
+        mounted_base_tokens: int = 0,
     ) -> None:
         self._store = store
         self._request_id = request_id
@@ -2609,6 +2611,7 @@ class _BoundarySnapshotProvider:
         self._paged_ssd_manager = paged_ssd_manager
         # Set when the stored sequence ends on a tail snapshot, not a boundary.
         self.tail_terminal_token_count = tail_terminal_token_count
+        self.mounted_base_tokens = mounted_base_tokens
         self.keep_staged_files = False
 
     def __contains__(self, tc: int) -> bool:
@@ -10631,6 +10634,7 @@ class Scheduler:
             in_memory_snapshots=extracted_in_memory,
             paged_ssd_manager=self.paged_ssd_cache_manager,
             tail_terminal_token_count=latest_tc if tail_terminal else None,
+            mounted_base_tokens=_request_count(request, "mounted_base_tokens"),
         )
 
         token_sequence = (
@@ -11826,7 +11830,7 @@ class Scheduler:
             return False
         files = prefix_cache.ssd_prefetch_candidates(
             request.prompt_token_ids,
-            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_keys=request.prefix_cache_extra_keys,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
         )
@@ -12143,9 +12147,23 @@ class Scheduler:
     ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
+        mounted_base = None
+        if request.prompt_cache is None and request.rebuild_mounted_cache is not None:
+            cache, _, _, reused_tokens, used_tail = request.rebuild_mounted_cache()
+            request.mounted_cache_key = (*request.mounted_cache_key[:-1], used_tail)
+            request.prompt_cache = cache
+            request.cached_tokens = reused_tokens
+            request.mounted_base_tokens = reused_tokens
+            request.remaining_tokens = request.prompt_token_ids[reused_tokens:]
         if request.prompt_cache is not None:
-            self._prefix_cache_prepared.add(request.request_id)
-            return
+            if request.mounted_cache_key is None or request.bypass_prefix_cache:
+                self._prefix_cache_prepared.add(request.request_id)
+                return
+            mounted_base = (
+                request.prompt_cache,
+                request.cached_tokens,
+                request.remaining_tokens,
+            )
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -12153,6 +12171,9 @@ class Scheduler:
         )
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
+
+        if mounted_base is not None:
+            minimum_prefix = max(minimum_prefix, mounted_base[1] + 1)
 
         prefix_cache = self._prefix_cache_for(request)
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
@@ -12164,7 +12185,7 @@ class Scheduler:
                 block_table, remaining = prefix_cache.fetch_cache(
                     request.request_id,
                     request.prompt_token_ids,
-                    extra_keys=request.vlm_extra_keys_for_cache,
+                    extra_keys=request.prefix_cache_extra_keys,
                     extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     record_stats=False,
@@ -12375,6 +12396,25 @@ class Scheduler:
         else:
             request.remaining_tokens = request.prompt_token_ids
 
+        if mounted_base is not None:
+            if request.cached_tokens <= mounted_base[1] or not self._validate_cache(
+                request.prompt_cache
+            ):
+                if request.block_table is not None:
+                    self._release_paged_cache_for_request(request.request_id)
+                    request.block_table = None
+                request.prompt_cache, request.cached_tokens, request.remaining_tokens = (
+                    mounted_base
+                )
+                request.shared_prefix_blocks = 0
+                request.pending_prefix_cache_tokens = 0
+            if request.memory_requeues:
+                request.prefill_resumed_tokens = max(
+                    0, request.cached_tokens - request.requeue_reported_cached_tokens
+                )
+            self._prefix_cache_prepared.add(request.request_id)
+            return
+
         # Lightning-MTP has a small prompt-history cache separate from the
         # backbone KV restored above.  Bind an exact cache-boundary sidecar (when
         # one exists) to this singleton timeline before any uncached suffix is
@@ -12390,7 +12430,7 @@ class Scheduler:
                 prompt_tokens=request.prompt_token_ids,
                 cached_tokens=request.cached_tokens,
                 prefix_cache=prefix_cache,
-                extra_keys=request.vlm_extra_keys_for_cache,
+                extra_keys=request.prefix_cache_extra_keys,
                 extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                 extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
             )
@@ -12428,7 +12468,7 @@ class Scheduler:
         block_table, _ = self.block_aware_cache.fetch_cache(
             request.request_id,
             request.prompt_token_ids[:system_end],
-            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_keys=request.prefix_cache_extra_keys,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
             record_stats=False,
@@ -13736,7 +13776,7 @@ class Scheduler:
                 cache_to_store,
                 model_cache_config,
                 snapshots,
-                request.vlm_extra_keys_for_cache,
+                request.prefix_cache_extra_keys,
                 request.vlm_extra_key_token_start_for_cache,
                 request.vlm_extra_key_ranges_for_cache,
                 not self._bypass_hot_cache_under_pressure(),
@@ -13748,7 +13788,7 @@ class Scheduler:
         self._inflight_store_futures[request_id] = future
         self._inflight_store_info[request_id] = _InflightStoreInfo(
             tokens=list(tokens),
-            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_keys=request.prefix_cache_extra_keys,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
         )
@@ -14628,6 +14668,24 @@ class Scheduler:
                 with mx.stream(self._stream):
                     self._publish_live_prefix(request)
                     self._prepare_prefix_cache_for_request(request, admitted)
+                    if (
+                        request.mounted_cache_key is not None
+                        and not self._validate_cache(request.prompt_cache)
+                    ):
+                        raise InvalidRequestError("Mounted KV cache cannot be restored")
+            except (InvalidRequestError, SegmentMissingError) as e:
+                self._release_paged_cache_for_request(request.request_id)
+                self.requests.pop(request.request_id, None)
+                self._clear_request_admission_bookkeeping(request.request_id)
+                rejected_outputs.append(
+                    RequestOutput(
+                        request_id=request.request_id,
+                        finished=True,
+                        finish_reason="error",
+                        error=str(e),
+                    )
+                )
+                continue
             except _PrefillEvictionNeeded as e:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
@@ -14663,7 +14721,11 @@ class Scheduler:
             cache_to_use = request.prompt_cache  # May be None
 
             # Validate cache before using it
-            if cache_to_use is not None and not self._validate_cache(cache_to_use):
+            if (
+                request.mounted_cache_key is None
+                and cache_to_use is not None
+                and not self._validate_cache(cache_to_use)
+            ):
                 logger.debug(
                     f"Request {request.request_id}: invalid cache detected, "
                     f"proceeding without cache"
@@ -16058,7 +16120,7 @@ class Scheduler:
                                         cache_to_store,
                                         model_cache_config,
                                         intermediate_snapshots,
-                                        request.vlm_extra_keys_for_cache,
+                                        request.prefix_cache_extra_keys,
                                         request.vlm_extra_key_token_start_for_cache,
                                         request.vlm_extra_key_ranges_for_cache,
                                         hot_cache_write_back,
@@ -16073,7 +16135,7 @@ class Scheduler:
                                 self._inflight_store_info[request_id] = (
                                     _InflightStoreInfo(
                                         tokens=list(token_sequence_to_store),
-                                        extra_keys=request.vlm_extra_keys_for_cache,
+                                        extra_keys=request.prefix_cache_extra_keys,
                                         extra_key_token_start=(
                                             request.vlm_extra_key_token_start_for_cache
                                         ),
@@ -16093,7 +16155,7 @@ class Scheduler:
                                     cache_to_store,
                                     model_cache_config,
                                     intermediate_snapshots,
-                                    request.vlm_extra_keys_for_cache,
+                                    request.prefix_cache_extra_keys,
                                     request.vlm_extra_key_token_start_for_cache,
                                     request.vlm_extra_key_ranges_for_cache,
                                     hot_cache_write_back,
@@ -16409,6 +16471,8 @@ class Scheduler:
             drafter.release_request(request.request_id)
         request.status = RequestStatus.WAITING
         request.batch_uid = None
+        if request.mounted_cache_key is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
@@ -16683,6 +16747,8 @@ class Scheduler:
         # oversized SDPA span. VLM inputs/embeds are preserved.
         request.status = RequestStatus.WAITING
         request.batch_uid = None
+        if request.mounted_cache_key is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
@@ -16930,7 +16996,7 @@ class Scheduler:
                     cache_to_store,
                     model_cache_config=model_cache_config,
                     boundary_snapshots=snapshots,
-                    extra_keys=request.vlm_extra_keys_for_cache,
+                    extra_keys=request.prefix_cache_extra_keys,
                     extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     hot_cache_write_back=hot_cache_write_back,
