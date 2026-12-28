@@ -5450,6 +5450,7 @@ class VLMBatchedEngine(BaseEngine):
             prebuilt_cached_tokens=int(kwargs.get("prebuilt_cached_tokens", 0) or 0),
             prebuilt_remaining_tokens=kwargs.get("prebuilt_remaining_tokens"),
             mounted_cache_key=kwargs.get("mounted_cache_key"),
+            rebuild_mounted_cache=kwargs.get("rebuild_mounted_cache"),
             **specprefill_kwargs,
         )
 
@@ -5584,6 +5585,7 @@ class VLMBatchedEngine(BaseEngine):
             prebuilt_cached_tokens=int(kwargs.get("prebuilt_cached_tokens", 0) or 0),
             prebuilt_remaining_tokens=kwargs.get("prebuilt_remaining_tokens"),
             mounted_cache_key=kwargs.get("mounted_cache_key"),
+            rebuild_mounted_cache=kwargs.get("rebuild_mounted_cache"),
             **specprefill_kwargs,
         )
 

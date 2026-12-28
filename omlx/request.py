@@ -9,6 +9,7 @@ request management system, simplified for MLX backend.
 
 import enum
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -20,6 +21,7 @@ DECODE_RATE_WINDOW_S = 3.0
 _DECODE_MARK_INTERVAL_S = 0.5
 
 MountedCacheKey = tuple[str, tuple[str, ...], str, tuple[int, ...]]
+MountCacheBuilder = Callable[[], tuple[list, list[int], int, int]]
 DecodeMarks = tuple[tuple[float, int], ...]
 
 
@@ -353,6 +355,7 @@ class Request:
     tools: list[dict[str, Any]] | None = None
     bypass_prefix_cache: bool = False
     mounted_cache_key: MountedCacheKey | None = None
+    rebuild_mounted_cache: MountCacheBuilder | None = None
 
     def __post_init__(self) -> None:
         if self.bypass_prefix_cache:

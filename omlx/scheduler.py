@@ -63,6 +63,7 @@ from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
+from .cache.kv_segments import SegmentMissingError
 from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
@@ -12144,6 +12145,11 @@ class Scheduler:
         if request.request_id in self._prefix_cache_prepared:
             return
         mounted_base = None
+        if request.prompt_cache is None and request.rebuild_mounted_cache is not None:
+            cache, _, _, reused_tokens = request.rebuild_mounted_cache()
+            request.prompt_cache = cache
+            request.cached_tokens = reused_tokens
+            request.remaining_tokens = request.prompt_token_ids[reused_tokens:]
         if request.prompt_cache is not None:
             if request.mounted_cache_key is None or request.bypass_prefix_cache:
                 self._prefix_cache_prepared.add(request.request_id)
@@ -12397,6 +12403,10 @@ class Scheduler:
                 )
                 request.shared_prefix_blocks = 0
                 request.pending_prefix_cache_tokens = 0
+            if request.memory_requeues:
+                request.prefill_resumed_tokens = max(
+                    0, request.cached_tokens - request.requeue_reported_cached_tokens
+                )
             self._prefix_cache_prepared.add(request.request_id)
             return
 
@@ -14653,6 +14663,23 @@ class Scheduler:
                 with mx.stream(self._stream):
                     self._publish_live_prefix(request)
                     self._prepare_prefix_cache_for_request(request, admitted)
+                    if request.mounted_cache_key is not None and not self._validate_cache(
+                        request.prompt_cache
+                    ):
+                        raise InvalidRequestError("Mounted KV cache cannot be restored")
+            except (InvalidRequestError, SegmentMissingError) as e:
+                self._release_paged_cache_for_request(request.request_id)
+                self.requests.pop(request.request_id, None)
+                self._clear_request_admission_bookkeeping(request.request_id)
+                rejected_outputs.append(
+                    RequestOutput(
+                        request_id=request.request_id,
+                        finished=True,
+                        finish_reason="error",
+                        error=str(e),
+                    )
+                )
+                continue
             except _PrefillEvictionNeeded as e:
                 self._pause_for_prefill_eviction(request, e.request)
                 break
@@ -14688,7 +14715,11 @@ class Scheduler:
             cache_to_use = request.prompt_cache  # May be None
 
             # Validate cache before using it
-            if cache_to_use is not None and not self._validate_cache(cache_to_use):
+            if (
+                request.mounted_cache_key is None
+                and cache_to_use is not None
+                and not self._validate_cache(cache_to_use)
+            ):
                 logger.debug(
                     f"Request {request.request_id}: invalid cache detected, "
                     f"proceeding without cache"
@@ -16434,6 +16465,8 @@ class Scheduler:
             drafter.release_request(request.request_id)
         request.status = RequestStatus.WAITING
         request.batch_uid = None
+        if request.mounted_cache_key is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
@@ -16708,6 +16741,8 @@ class Scheduler:
         # oversized SDPA span. VLM inputs/embeds are preserved.
         request.status = RequestStatus.WAITING
         request.batch_uid = None
+        if request.mounted_cache_key is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
@@ -17032,6 +17067,8 @@ class Scheduler:
             request.requeue_media_end = self._media_token_end(request.prompt_token_ids)
         request.status = RequestStatus.WAITING
         request.batch_uid = None
+        if request.mounted_cache_key is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
