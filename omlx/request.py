@@ -282,7 +282,9 @@ class Request:
         return None if self.adapter is None else ("lora", self.adapter)
 
     @property
-    def vlm_extra_keys_for_cache(self) -> tuple[str, ...] | tuple[str, MountedCacheKey] | None:
+    def prefix_cache_extra_keys(
+        self,
+    ) -> tuple[str, ...] | tuple[str, MountedCacheKey] | None:
         """Return whole-request prefix-cache identity."""
         if self.mounted_cache_key is not None:
             return ("mounted-segments-v1", self.mounted_cache_key)

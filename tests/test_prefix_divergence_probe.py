@@ -33,7 +33,7 @@ def _request(prompt_ids, cached_tokens=0, request_id="req-new", keys=_TEXT_ONLY)
         request_id=request_id,
         prompt_token_ids=prompt_ids,
         cached_tokens=cached_tokens,
-        vlm_extra_keys_for_cache=keys.extra_keys,
+        prefix_cache_extra_keys=keys.extra_keys,
         vlm_extra_key_token_start_for_cache=keys.extra_key_token_start,
         vlm_extra_key_ranges_for_cache=keys.extra_key_ranges,
     )

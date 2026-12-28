@@ -815,7 +815,7 @@ def test_scheduler_exact_split_hit_reprefills_only_last_block():
     request = MagicMock(bypass_prefix_cache=False)
     request.request_id = "exact-hit"
     request.prompt_token_ids = list(range(12))
-    request.vlm_extra_keys_for_cache = None
+    request.prefix_cache_extra_keys = None
     request.vlm_extra_key_token_start_for_cache = None
     request.vlm_extra_key_ranges_for_cache = None
 
@@ -916,7 +916,7 @@ def test_scheduler_restores_system_tail_when_longer_match_has_no_sidecar(tmp_pat
         request.request_id = "new-context"
         request.prompt_token_ids = conversation + [90, 91]
         request.system_prefix_end = 13
-        request.vlm_extra_keys_for_cache = None
+        request.prefix_cache_extra_keys = None
         request.vlm_extra_key_token_start_for_cache = None
         request.vlm_extra_key_ranges_for_cache = None
 

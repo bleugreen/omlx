@@ -744,7 +744,7 @@ class _CacheKeys(NamedTuple):
 
 def _cache_keys(request: Request) -> _CacheKeys:
     return _CacheKeys(
-        request.vlm_extra_keys_for_cache,
+        request.prefix_cache_extra_keys,
         request.vlm_extra_key_token_start_for_cache,
         request.vlm_extra_key_ranges_for_cache,
     )
@@ -11827,7 +11827,7 @@ class Scheduler:
             return False
         files = prefix_cache.ssd_prefetch_candidates(
             request.prompt_token_ids,
-            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_keys=request.prefix_cache_extra_keys,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
         )
@@ -12180,7 +12180,7 @@ class Scheduler:
                 block_table, remaining = prefix_cache.fetch_cache(
                     request.request_id,
                     request.prompt_token_ids,
-                    extra_keys=request.vlm_extra_keys_for_cache,
+                    extra_keys=request.prefix_cache_extra_keys,
                     extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     record_stats=False,
@@ -12425,7 +12425,7 @@ class Scheduler:
                 prompt_tokens=request.prompt_token_ids,
                 cached_tokens=request.cached_tokens,
                 prefix_cache=prefix_cache,
-                extra_keys=request.vlm_extra_keys_for_cache,
+                extra_keys=request.prefix_cache_extra_keys,
                 extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                 extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
             )
@@ -12463,7 +12463,7 @@ class Scheduler:
         block_table, _ = self.block_aware_cache.fetch_cache(
             request.request_id,
             request.prompt_token_ids[:system_end],
-            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_keys=request.prefix_cache_extra_keys,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
             record_stats=False,
@@ -13771,7 +13771,7 @@ class Scheduler:
                 cache_to_store,
                 model_cache_config,
                 snapshots,
-                request.vlm_extra_keys_for_cache,
+                request.prefix_cache_extra_keys,
                 request.vlm_extra_key_token_start_for_cache,
                 request.vlm_extra_key_ranges_for_cache,
                 not self._bypass_hot_cache_under_pressure(),
@@ -13783,7 +13783,7 @@ class Scheduler:
         self._inflight_store_futures[request_id] = future
         self._inflight_store_info[request_id] = _InflightStoreInfo(
             tokens=list(tokens),
-            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_keys=request.prefix_cache_extra_keys,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
         )
@@ -14663,8 +14663,9 @@ class Scheduler:
                 with mx.stream(self._stream):
                     self._publish_live_prefix(request)
                     self._prepare_prefix_cache_for_request(request, admitted)
-                    if request.mounted_cache_key is not None and not self._validate_cache(
-                        request.prompt_cache
+                    if (
+                        request.mounted_cache_key is not None
+                        and not self._validate_cache(request.prompt_cache)
                     ):
                         raise InvalidRequestError("Mounted KV cache cannot be restored")
             except (InvalidRequestError, SegmentMissingError) as e:
@@ -16114,7 +16115,7 @@ class Scheduler:
                                         cache_to_store,
                                         model_cache_config,
                                         intermediate_snapshots,
-                                        request.vlm_extra_keys_for_cache,
+                                        request.prefix_cache_extra_keys,
                                         request.vlm_extra_key_token_start_for_cache,
                                         request.vlm_extra_key_ranges_for_cache,
                                         hot_cache_write_back,
@@ -16129,7 +16130,7 @@ class Scheduler:
                                 self._inflight_store_info[request_id] = (
                                     _InflightStoreInfo(
                                         tokens=list(token_sequence_to_store),
-                                        extra_keys=request.vlm_extra_keys_for_cache,
+                                        extra_keys=request.prefix_cache_extra_keys,
                                         extra_key_token_start=(
                                             request.vlm_extra_key_token_start_for_cache
                                         ),
@@ -16149,7 +16150,7 @@ class Scheduler:
                                     cache_to_store,
                                     model_cache_config,
                                     intermediate_snapshots,
-                                    request.vlm_extra_keys_for_cache,
+                                    request.prefix_cache_extra_keys,
                                     request.vlm_extra_key_token_start_for_cache,
                                     request.vlm_extra_key_ranges_for_cache,
                                     hot_cache_write_back,
@@ -16990,7 +16991,7 @@ class Scheduler:
                     cache_to_store,
                     model_cache_config=model_cache_config,
                     boundary_snapshots=snapshots,
-                    extra_keys=request.vlm_extra_keys_for_cache,
+                    extra_keys=request.prefix_cache_extra_keys,
                     extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     hot_cache_write_back=hot_cache_write_back,
@@ -17067,8 +17068,6 @@ class Scheduler:
             request.requeue_media_end = self._media_token_end(request.prompt_token_ids)
         request.status = RequestStatus.WAITING
         request.batch_uid = None
-        if request.mounted_cache_key is not None:
-            self._prefix_cache_prepared.discard(request.request_id)
         request.prompt_cache = None
         request.cached_tokens = 0
         request.prefill_resumed_tokens = 0
