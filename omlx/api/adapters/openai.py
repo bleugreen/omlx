@@ -29,7 +29,7 @@ from ..openai_models import (
     PromptTokensDetails,
     Usage,
 )
-from ..thinking import extract_thinking
+from ..thinking import extract_thinking, strip_keep_indent
 from ..utils import clean_special_tokens, extract_text_content
 from ..tool_calling import convert_tools_for_template
 
@@ -112,7 +112,7 @@ class OpenAIAdapter(BaseAdapter):
         thinking_content, regular_content = extract_thinking(
             raw_text, truncated=response.finish_reason == "length"
         )
-        content = regular_content.strip() if regular_content else None
+        content = strip_keep_indent(regular_content) if regular_content else None
 
         # Determine finish reason
         finish_reason = (

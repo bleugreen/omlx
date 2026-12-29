@@ -33,7 +33,7 @@ from omlx.exceptions import (
 from omlx.mcp.tools import merge_tools
 from omlx.mcp.types import MCPTool
 from omlx.model_settings import ModelSettings, ModelSettingsManager
-from omlx.request import TokenLogprob
+from omlx.request import RequestOutput, TokenLogprob
 from omlx.server import (
     EngineType,
     SamplingDefaults,
@@ -2631,6 +2631,66 @@ def test_thinking_detection_reads_a_vlm_media_prompt():
     prompt = srv._render_chat_prompt_for_thinking_detection(MagicMock(), [], kwargs)
 
     assert prompt == ("prompt", [7, 8])
+
+
+@pytest.mark.parametrize(
+    ("path", "request_body", "read_answer"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "Hi"}]},
+            lambda body: body["choices"][0]["message"]["content"],
+        ),
+        (
+            "/v1/messages",
+            {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16},
+            lambda body: body["content"][-1]["text"],
+        ),
+        (
+            "/v1/responses",
+            {"input": "Hi", "store": False},
+            lambda body: body["output"][-1]["content"][0]["text"],
+        ),
+    ],
+)
+@pytest.mark.parametrize("prefix", ["", "<think>reasoning</think>\n"])
+def test_nonstream_answer_keeps_leading_indentation(
+    monkeypatch, prepared_chat_engine, path, request_body, read_answer, prefix
+):
+    answer = "    def foo():\n        return 1"
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine._engine = SimpleNamespace(
+        generate=AsyncMock(
+            return_value=RequestOutput(
+                request_id="test",
+                output_text=prefix + answer,
+                finished=True,
+                finish_reason="stop",
+            )
+        )
+    )
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(path, json={"model": "test-model", **request_body})
+
+    assert response.status_code == 200, response.text
+    assert read_answer(response.json()) == answer
 
 
 @pytest.mark.parametrize("ignore_eos", [None, True])

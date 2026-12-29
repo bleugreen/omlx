@@ -36,6 +36,13 @@ def normalize_think_tags(text: str) -> str:
     )
 
 
+def strip_keep_indent(text: str) -> str:
+    """Strip outer whitespace but keep the first text line's indentation."""
+    text = text.rstrip()
+    indent_end = len(text) - len(text.lstrip())
+    return text[text.rfind("\n", 0, indent_end) + 1 :]
+
+
 # Regex for non-streaming extraction (complete text)
 _THINKING_PATTERN = re.compile(r'<think>(.*?)</think>', re.DOTALL)
 # Handle case where <think> is missing but </think> is present
@@ -283,14 +290,14 @@ def extract_thinking(
 
     if thinking_parts:
         thinking = "\n".join(thinking_parts).strip()
-        return (thinking, remaining.strip())
+        return (thinking, strip_keep_indent(remaining))
 
     # Handle partial: content before </think> without <think> tag
     if '</think>' in text and '<think>' not in text:
         match = _THINKING_TAIL_PATTERN.match(text)
         if match:
             thinking = match.group(1).strip()
-            remaining = text[match.end():].strip()
+            remaining = strip_keep_indent(text[match.end():])
             return (thinking, remaining)
 
     # Malformed: <think> opened but never closed. Drop the open tag and
@@ -299,7 +306,7 @@ def extract_thinking(
         idx = text.index('<think>')
         before = text[:idx]
         after = text[idx + _OPEN_LEN:]
-        return ("", (before + after).strip())
+        return ("", strip_keep_indent(before + after))
 
     return ("", text)
 
@@ -313,15 +320,15 @@ def _extract_leading_thinking(
     elif body.startswith(_CLOSE_TAG):
         # The model skipped thinking and wrote only the close tag, which
         # ThinkingParser drops before the answer too.
-        return ("", body[_CLOSE_LEN:].strip())
+        return ("", strip_keep_indent(body[_CLOSE_LEN:]))
     elif not start_in_thinking:
         return ("", text)
     end = body.find(_CLOSE_TAG)
     if end < 0:
         # Unclosed: thinking when cut off by the length limit, otherwise the
         # same recovery as extract_thinking (the body is the answer).
-        return (body.strip(), "") if truncated else ("", body.strip())
-    return (body[:end].strip(), body[end + _CLOSE_LEN :].strip())
+        return (body.strip(), "") if truncated else ("", strip_keep_indent(body))
+    return (body[:end].strip(), strip_keep_indent(body[end + _CLOSE_LEN :]))
 
 
 class ThinkingParser:

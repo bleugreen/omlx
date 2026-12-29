@@ -548,6 +548,15 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
     )
 
 
+@pytest.mark.parametrize("leading_only", [False, True])
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+@pytest.mark.parametrize("separator", ["", "\n", "\n  \n"])
+def test_extract_thinking_keeps_answer_indentation(separator, indent, leading_only):
+    answer = f"{indent}def foo():\n{indent}{indent}return 1"
+    text = f"<think>\n  plan\n</think>{separator}{answer}\n"
+    assert extract_thinking(text, leading_only=leading_only) == ("plan", answer)
+
+
 @pytest.mark.parametrize(
     "name",
     [

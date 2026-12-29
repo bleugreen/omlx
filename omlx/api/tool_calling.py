@@ -33,7 +33,7 @@ from jsonschema.exceptions import UndefinedTypeCheck
 
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
-from .thinking import extract_thinking, leading_thinking_only
+from .thinking import extract_thinking, leading_thinking_only, strip_keep_indent
 
 logger = logging.getLogger(__name__)
 
@@ -2290,8 +2290,10 @@ def parse_tool_calls(
         cleaned_text, tool_calls = _parse_k2_tool_calls(text, tools)
         cleaned_text = re.sub(
             r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
-        ).strip()
-        return cleaned_text, tool_calls or None
+        )
+        if tool_calls:
+            return cleaned_text.strip(), tool_calls
+        return strip_keep_indent(cleaned_text), None
 
     cleaned_text, tool_calls = _parse_tool_calls_impl(
         text, tokenizer, tools, parse_errors
@@ -2313,11 +2315,12 @@ def _parse_tool_calls_impl(
     # Remove thinking tags if present (reasoning models)
     if leading_thinking_only(tokenizer):
         # Only a leading block is thinking; later tags are answer text.
-        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
+        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1]
     else:
         cleaned_text = re.sub(
             r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
-        ).strip()
+        )
+    cleaned_text = strip_keep_indent(cleaned_text)
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
@@ -2343,7 +2346,9 @@ def _parse_tool_calls_impl(
         if attr_calls:
             remainder = cleaned_text[pos:]
             tail, calls = _parse_tool_calls_impl(remainder, tokenizer, tools)
-            prose.append(remainder[: len(remainder) - len(remainder.lstrip())] + tail)
+            prose.append(
+                remainder[: len(remainder) - len(remainder.lstrip())] + tail.lstrip()
+            )
             return "".join(prose).strip(), attr_calls + (calls or [])
 
     # Recover missing outer wrappers through the same schema-aware XML path.
@@ -2563,7 +2568,9 @@ def _parse_tool_calls_impl(
                     "stripping markers. Raw content: %s",
                     stripped,
                 )
-            cleaned_text = _strip_marker_spans(cleaned_text, _start, _end).strip()
+            cleaned_text = strip_keep_indent(
+                _strip_marker_spans(cleaned_text, _start, _end)
+            )
         elif _start:
             idx = cleaned_text.find(_start)
             if idx >= 0:
@@ -2572,13 +2579,15 @@ def _parse_tool_calls_impl(
                     "stripping marker. Raw content: %s",
                     cleaned_text[idx:],
                 )
-                cleaned_text = cleaned_text[:idx].strip()
+                cleaned_text = strip_keep_indent(cleaned_text[:idx])
 
     # Strip Hermes markers if still present (models without has_tool_calling)
     if "<|tool_call_start|>" in cleaned_text:
-        cleaned_text = _strip_marker_spans(
-            cleaned_text, "<|tool_call_start|>", "<|tool_call_end|>"
-        ).strip()
+        cleaned_text = strip_keep_indent(
+            _strip_marker_spans(
+                cleaned_text, "<|tool_call_start|>", "<|tool_call_end|>"
+            )
+        )
 
     return cleaned_text, None
 
@@ -2884,7 +2893,10 @@ def parse_qwen_tool_calls(
     if pos == 0:
         cleaned, parsed = parse_tool_calls(text, tokenizer, tools)
         return cleaned, parsed, ()
-    return "".join(prose).strip(), calls or None, tuple(errors)
+    cleaned = "".join(prose)
+    if calls:
+        return cleaned.strip(), calls, tuple(errors)
+    return strip_keep_indent(cleaned), None, tuple(errors)
 
 
 def extract_tool_calls_with_thinking(
@@ -2953,7 +2965,7 @@ def extract_tool_calls_with_thinking(
             stream_filter.recovery_candidate_is_payload()
             and stream_filter.take_recovery_candidate().startswith(dsml_start)
         ):
-            cleaned_text = visible.strip()
+            cleaned_text = strip_keep_indent(visible)
             errors.append("incomplete")
         parse_errors = tuple(errors)
         rejected = []

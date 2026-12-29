@@ -221,6 +221,7 @@ from .api.thinking import (
     extract_thinking,
     leading_thinking_only,
     prompt_opens_thinking,
+    strip_keep_indent,
 )
 from .api.tool_calling import (
     ToolCallExtraction,
@@ -6540,7 +6541,11 @@ async def create_chat_completion(
                 choices=[
                     ChatCompletionChoice(
                         message=AssistantMessage(
-                            content=cleaned_text.strip() if cleaned_text else None,
+                            content=(
+                                strip_keep_indent(cleaned_text)
+                                if cleaned_text
+                                else None
+                            ),
                             reasoning_content=(
                                 cleaned_thinking if cleaned_thinking else None
                             ),
@@ -9440,7 +9445,7 @@ async def create_anthropic_message(
                             pass
 
             response = convert_internal_to_anthropic_response(
-                text=cleaned_text.strip() if cleaned_text else "",
+                text=strip_keep_indent(cleaned_text) if cleaned_text else "",
                 model=request.model,
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -10319,7 +10324,7 @@ async def create_response(
             reasoning_text = (cleaned_thinking or "").strip()
             if reasoning_text:
                 output_items.append(build_reasoning_output_item(reasoning_text))
-            message_text = cleaned_text.strip() if cleaned_text else ""
+            message_text = strip_keep_indent(cleaned_text) if cleaned_text else ""
             if message_text or not tool_calls:
                 output_items.append(build_message_output_item(message_text))
 

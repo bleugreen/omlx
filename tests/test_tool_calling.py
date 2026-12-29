@@ -2527,6 +2527,23 @@ class TestParseToolCallsWithThinkingFallback:
         assert tool_calls is None
         assert cleaned == "Here is my answer."
 
+    @pytest.mark.parametrize(
+        "markers",
+        [
+            None,
+            ("<tool_call>", "</tool_call>"),
+            ("<ifm|tool_calls>", "</ifm|tool_calls>"),
+        ],
+    )
+    def test_answer_indentation_survives_without_tool_calls(self, markers):
+        tok = _make_tokenizer()
+        if markers:
+            tok.has_tool_calling = True
+            tok.tool_call_start, tok.tool_call_end = markers
+            tok.tool_parser = None
+        answer = "    def foo():\n        return 1"
+        assert parse_tool_calls("\n" + answer + "\n", tok) == (answer, None)
+
     def test_empty_thinking_no_fallback(self):
         """Empty thinking content skips fallback gracefully."""
         thinking = ""
@@ -5399,6 +5416,29 @@ def test_final_qwen_outer_recovery_preserves_parameter_bytes(
     assert not result.parse_errors
     assert json.loads(result.tool_calls[0].function.arguments) == {"content": value}
     assert result.cleaned_text == ""
+
+
+def test_cut_off_qwen_call_keeps_answer_indentation(final_qwen_parser):
+    tok, tools = final_qwen_parser
+    raw = "    def foo():\n<tool_call><function=write><parameter=content>partial"
+    result = extract_tool_calls_with_thinking(
+        "", raw, tok, tools, finish_reason="length"
+    )
+    assert result.cleaned_text == "    def foo():"
+    assert not result.tool_calls
+    assert result.parse_errors == ("incomplete",)
+
+
+@pytest.mark.parametrize(
+    "start, end", [("[TOOL_CALLS]", ""), ("<|tool_call_start|>", "<|tool_call_end|>")]
+)
+def test_unparsed_call_markers_keep_answer_indentation(start, end):
+    tok = _make_tokenizer(start)
+    tok.has_tool_calling = not end
+    tok.tool_call_end = end
+    tok.tool_parser = MagicMock(side_effect=ValueError("cut off"))
+    raw = f"    def foo():\n{start}partial{end}"
+    assert parse_tool_calls(raw, tok) == ("    def foo():", None)
 
 
 @pytest.mark.parametrize("suffix", ["", "</tool_call>"])
