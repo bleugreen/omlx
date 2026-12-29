@@ -3153,7 +3153,7 @@ async def test_mounted_chat_reports_a_restored_sink_as_cached(monkeypatch, tmp_p
         # The conversation KV holds the sink even after the store has dropped it.
         _drop_sinks(rig.store)
         again = await rig.chat(segments, _MOUNTED_SYSTEM + _MOUNTED_TURN_2)
-        assert again.cached_tokens >= shared
+        assert again.cached_tokens == second.prompt_tokens - len("<assistant>")
         _assert_same_generation(again, second)
 
 
