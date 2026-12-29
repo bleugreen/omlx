@@ -12418,7 +12418,8 @@ class Scheduler:
                 request.prefill_resumed_tokens = 0
             if request.memory_requeues:
                 request.prefill_resumed_tokens = max(
-                    0, request.cached_tokens - request.requeue_reported_cached_tokens
+                    request.prefill_resumed_tokens,
+                    request.cached_tokens - request.requeue_reported_cached_tokens,
                 )
             self._prefix_cache_prepared.add(request.request_id)
             return

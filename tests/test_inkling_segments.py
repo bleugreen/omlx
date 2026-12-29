@@ -2991,12 +2991,14 @@ async def _mounted_chat(
         for future in list(scheduler._inflight_store_futures.values()):
             await asyncio.wrap_future(future)
 
-    async def post(segments, messages, *, stream=False, cache=True, frame=None):
+    async def post(
+        segments, messages, *, stream=False, cache=True, frame=None, max_tokens=4
+    ):
         body = {
             "model": "tiny-mounted",
             "segments": segments,
             "messages": messages,
-            "max_tokens": 4,
+            "max_tokens": max_tokens,
             "temperature": 0.0,
             "logprobs": True,
             "stream": stream,
@@ -3184,6 +3186,54 @@ async def test_mounted_chat_recovery_keeps_a_cold_sink_uncached(
         _assert_same_generation(
             recovered, await rig.chat(segments, messages, cache=False)
         )
+
+
+async def test_mounted_chat_memory_requeue_reports_a_rebuilt_sink_as_computed(
+    monkeypatch, tmp_path
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path) as rig:
+        from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+        segments = [rig.segment("a.rs", "pub const SALT: u32 = 7;")]
+        segment_tokens = rig.store.get(segments[0]).tokens
+        await rig.chat(segments, _MOUNTED_SYSTEM + _MOUNTED_TURN_1)
+        chats = [
+            _MOUNTED_SYSTEM + [{"role": "user", "content": text * 50}]
+            for text in ("Who reads SALT? ", "Who sets SALT? ")
+        ]
+
+        forward = LanguageModel.__call__
+        requeued = 0
+
+        def _requeue_once_both_run(self, inputs, *args, **kwargs):
+            nonlocal requeued
+            if not requeued and len(rig.scheduler.running) == 2:
+                requeued = rig.scheduler.request_memory_requeue()
+            return forward(self, inputs, *args, **kwargs)
+
+        monkeypatch.setattr(LanguageModel, "__call__", _requeue_once_both_run)
+
+        detach = rig.scheduler._detach_for_memory_requeue
+        detached = []
+
+        def _detach_and_evict(request):
+            detached.append((request.cached_tokens, request.prefill_resumed_tokens))
+            detach(request)
+            _drop_sinks(rig.store)
+            rig.scheduler.block_aware_cache.clear()
+            rig.scheduler.paged_ssd_cache_manager.clear()
+
+        monkeypatch.setattr(
+            rig.scheduler, "_detach_for_memory_requeue", _detach_and_evict
+        )
+        outputs = await asyncio.gather(
+            *(rig.chat(segments, messages, max_tokens=64) for messages in chats)
+        )
+
+        warm = segment_tokens + len(_CUSTOM_SINK)
+        assert detached == [(warm, 0), (warm, 0)]
+        # The first rebuild prefills the sink; the second finds it cached.
+        assert sorted(o.cached_tokens for o in outputs) == [segment_tokens, warm]
 
 
 @pytest.mark.parametrize("keep_tail", [False, True])
