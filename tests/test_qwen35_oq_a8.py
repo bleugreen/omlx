@@ -1450,3 +1450,13 @@ def test_a8_prefill_leaves_the_last_prompt_token_to_the_decode_kernels(monkeypat
     model = SimpleNamespace(language_model=language_model, named_modules=lambda: [])
     qwen35_oq_a8.apply_qwen35_oq_a8_patch(model)
     assert language_model.prefills_last_token is False
+
+
+def test_batched_total_rows_are_eligible_while_single_token_decode_stays_off():
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    config = dispatch.OqA8Config(min_tokens=128)
+    assert dispatch._shape_eligible(mx.zeros((6, 32, 64), mx.bfloat16), config)
+    assert not dispatch._shape_eligible(mx.zeros((1, 32, 64), mx.bfloat16), config)
+    assert not dispatch._shape_eligible(mx.zeros((256, 1, 64), mx.bfloat16), config)
+    assert ("mlx_lm.models.qwen3_next", "Qwen3NextMLP") in dispatch._MLP_TARGETS

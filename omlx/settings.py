@@ -2204,7 +2204,11 @@ class GlobalSettings:
             ),
             paged_ssd_cache_auto_size=self.cache.ssd_cache_max_size.lower() == "auto",
             hot_cache_max_size=self.cache.get_hot_cache_max_size_bytes(),
-            decision_prefix_cache_bytes=None if self.cache.enabled else 0,
+            decision_prefix_cache_bytes=(
+                (self.cache.get_hot_cache_max_size_bytes() or 1024**3)
+                if self.cache.enabled
+                else 0
+            ),
             hot_cache_write_through=self.cache.hot_cache_write_through,
             gdn_ssd_split_enabled=self.cache.get_gdn_ssd_split_enabled(),
             gdn_ssd_pending_max_bytes=parse_size(

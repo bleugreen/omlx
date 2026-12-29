@@ -4730,6 +4730,7 @@ class EnginePool:
                         model_name=entry.model_path,
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
+                        model_settings=model_settings,
                     )
                 elif effective_type == "vlm":
                     engine = VLMBatchedEngine(

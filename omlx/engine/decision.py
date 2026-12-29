@@ -20,6 +20,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor
 from ..model_discovery import decision_kind
+from ..model_settings import a8_prefill_on
 from ..models.clef import ClefModel
 from ..models.d1 import D1Model
 from ..models.d3 import D3Model
@@ -44,6 +45,18 @@ DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model | HindsightModel
 DECISION_PREFIX_CACHE_BYTES = 1024**3
 
 
+def _resolve_prefix_cache_bytes(scheduler_config: SchedulerConfig | None) -> int:
+    if scheduler_config is None:
+        return 0
+    explicit = getattr(scheduler_config, "decision_prefix_cache_bytes", None)
+    if explicit is not None:
+        return max(0, int(explicit))
+    if getattr(scheduler_config, "paged_ssd_cache_dir", None):
+        hot = int(getattr(scheduler_config, "hot_cache_max_size", 0) or 0)
+        return hot if hot > 0 else DECISION_PREFIX_CACHE_BYTES
+    return 0
+
+
 class DecisionEngine(BaseNonStreamingEngine):
     """Engine for ``/v1/systemone`` decision models."""
 
@@ -52,6 +65,7 @@ class DecisionEngine(BaseNonStreamingEngine):
         model_name: str,
         trust_remote_code: bool = False,
         scheduler_config: SchedulerConfig | None = None,
+        model_settings: Any = None,
     ):
         super().__init__()
         self._model_name = model_name
@@ -59,8 +73,10 @@ class DecisionEngine(BaseNonStreamingEngine):
         self._prefill_step = max(
             1, int(getattr(scheduler_config, "prefill_step_size", 0) or 2048)
         )
-        self._prefix_cache_enabled = bool(
-            getattr(scheduler_config, "paged_ssd_cache_dir", None)
+        self._prefix_cache_bytes = _resolve_prefix_cache_bytes(scheduler_config)
+        self._a8_prefill = a8_prefill_on(model_settings)
+        self._a8_min_tokens = int(
+            getattr(model_settings, "a8_prefill_min_tokens", 128) or 128
         )
         self._model: DecisionModel | None = None
         self._kind: str | None = None
@@ -96,10 +112,14 @@ class DecisionEngine(BaseNonStreamingEngine):
         model = _MODEL_CLASSES[kind](
             self._model_name, trust_remote_code=self._trust_remote_code
         )
+        backbone = getattr(model, "backbone", None)
+        if backbone is not None:
+            backbone.a8_prefill = self._a8_prefill
+            backbone.a8_min_tokens = self._a8_min_tokens
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(get_mlx_executor(), model.load)
-        if self._prefix_cache_enabled and isinstance(model, ClefModel | OpenJevModel):
-            model.backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
+        if self._prefix_cache_bytes > 0 and isinstance(model, ClefModel | OpenJevModel):
+            model.backbone.prefix_cache = PrefixCache(self._prefix_cache_bytes)
         self._model = model
         self._kind = kind
         logger.info(f"Decision engine started: {self._model_name}")
