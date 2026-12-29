@@ -12149,13 +12149,18 @@ class Scheduler:
             return
         mounted_base = None
         if request.prompt_cache is None and request.rebuild_mounted_cache is not None:
-            cache, _, _, reused_tokens, used_tail = request.rebuild_mounted_cache()
+            cache, _, _, reused_tokens, used_tail, cold_tokens = (
+                request.rebuild_mounted_cache()
+            )
+            # A sink this request built earlier is warm now, but is still its own work.
+            request.mounted_cold_tokens = max(request.mounted_cold_tokens, cold_tokens)
             request.mounted_cache_key = (*request.mounted_cache_key[:-1], used_tail)
             request.prompt_cache = cache
             request.cached_tokens = reused_tokens
             request.mounted_base_tokens = reused_tokens
             request.remaining_tokens = request.prompt_token_ids[reused_tokens:]
         if request.prompt_cache is not None:
+            request.prefill_resumed_tokens = request.mounted_cold_tokens
             if request.mounted_cache_key is None or request.bypass_prefix_cache:
                 self._prefix_cache_prepared.add(request.request_id)
                 return
@@ -12406,11 +12411,15 @@ class Scheduler:
                 request.prompt_cache, request.cached_tokens, request.remaining_tokens = (
                     mounted_base
                 )
+                request.prefill_resumed_tokens = request.mounted_cold_tokens
                 request.shared_prefix_blocks = 0
                 request.pending_prefix_cache_tokens = 0
+            else:
+                request.prefill_resumed_tokens = 0
             if request.memory_requeues:
                 request.prefill_resumed_tokens = max(
-                    0, request.cached_tokens - request.requeue_reported_cached_tokens
+                    request.prefill_resumed_tokens,
+                    request.cached_tokens - request.requeue_reported_cached_tokens,
                 )
             self._prefix_cache_prepared.add(request.request_id)
             return

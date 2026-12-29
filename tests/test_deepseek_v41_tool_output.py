@@ -110,6 +110,15 @@ def test_http_extraction_reports_rejected_dsml(text, errors):
     assert not result.tool_calls
 
 
+def test_cut_off_dsml_call_keeps_answer_indentation():
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    result = extract_tool_calls_with_thinking(
+        "", "    def foo():\n" + PARTIAL, Tokenizer({}), tools, finish_reason="length"
+    )
+    assert result.cleaned_text == "    def foo():"
+    assert result.parse_errors == ("incomplete",)
+
+
 def test_server_thinking_filter_preserves_literal_dsml():
     from omlx.api.tool_calling import ToolCallStreamFilter
 

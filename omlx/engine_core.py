@@ -829,6 +829,7 @@ class EngineCore:
         adapter: str | None = None,
         prebuilt_prompt_cache: Optional[List[Any]] = None,
         prebuilt_cached_tokens: int = 0,
+        prebuilt_cold_tokens: int = 0,
         prebuilt_remaining_tokens: Optional[List[int]] = None,
         mounted_cache_key: MountedCacheKey | None = None,
         rebuild_mounted_cache: MountCacheBuilder | None = None,
@@ -884,6 +885,7 @@ class EngineCore:
         if has_prebuilt:
             request.prompt_cache = prebuilt_prompt_cache
             request.cached_tokens = max(0, int(prebuilt_cached_tokens))
+            request.mounted_cold_tokens = prebuilt_cold_tokens
             if mounted_cache_key is not None:
                 request.mounted_base_tokens = request.cached_tokens
             request.packed_prefill_excluded = True

@@ -1461,19 +1461,19 @@ class KVSegmentStore:
 
     def _get_or_build_sink(
         self, inner: Any, tokenizer: Any, model_key: str, frame: str
-    ) -> tuple[int, list]:
+    ) -> tuple[int, list, bool]:
         sink_key = (model_key, frame)
         with self._lock:
             cached = self._sinks.get(sink_key)
         if cached is not None:
-            return cached
+            return (*cached, False)
         sink_ids = _sink_prefix_ids(tokenizer)
         sink_cache = inner.make_cache()
         _prefill_tokens(inner, sink_ids, sink_cache)
         result = (len(sink_ids), sink_cache)
         with self._lock:
             self._sinks[sink_key] = result
-        return result
+        return (*result, True)
 
     def _get_or_build_custom_sink(
         self,
@@ -1482,7 +1482,7 @@ class KVSegmentStore:
         model_key: str,
         frame: str,
         custom_sink_ids: list[int],
-    ) -> tuple[int, list]:
+    ) -> tuple[int, list, bool]:
         if not custom_sink_ids:
             return self._get_or_build_sink(inner, tokenizer, model_key, frame)
         default_ids = _sink_prefix_ids(tokenizer)
@@ -1496,7 +1496,7 @@ class KVSegmentStore:
             cached = self._custom_sinks.get(key)
             if cached is not None:
                 self._custom_sinks.move_to_end(key)
-                return cached
+                return (*cached, False)
         sink_cache = inner.make_cache()
         _prefill_tokens(inner, custom_sink_ids, sink_cache)
         result = (len(custom_sink_ids), sink_cache)
@@ -1505,7 +1505,7 @@ class KVSegmentStore:
             self._custom_sinks.move_to_end(key)
             while len(self._custom_sinks) > _MAX_CUSTOM_SINKS:
                 self._custom_sinks.popitem(last=False)
-        return result
+        return (*result, True)
 
     def _disk_paths(self, disk_dir: Path, segment_id: str) -> tuple[Path, Path]:
         return (
@@ -2190,7 +2190,9 @@ class KVSegmentStore:
         if existing is not None and (not keep_tail or existing.tail is not None):
             return existing, False
 
-        sink_len, sink_cache = self._get_or_build_sink(inner, tokenizer, model_key, frame)
+        sink_len, sink_cache, _ = self._get_or_build_sink(
+            inner, tokenizer, model_key, frame
+        )
         file_ids = list(
             tokenizer.encode(_frame_text(path, content), add_special_tokens=False)
         )
@@ -2333,7 +2335,9 @@ class KVSegmentStore:
         if not pending:
             return [r for r in results if r is not None]
 
-        sink_len, sink_cache = self._get_or_build_sink(inner, tokenizer, model_key, frame)
+        sink_len, sink_cache, _ = self._get_or_build_sink(
+            inner, tokenizer, model_key, frame
+        )
         global_indices = _global_kv_indices(inner)
         chain_parents = (
             loop_chain_parents(inner, global_indices, codec=active_codec)
@@ -2444,11 +2448,13 @@ class KVSegmentStore:
         separators: bool = False,
         replay_tokens: int = 0,
         custom_sink_ids: list[int] | None = None,
-    ) -> tuple[list, list[int], int, int, bool]:
+    ) -> tuple[list, list[int], int, int, bool, int]:
         """Stitch segments into a NoPE KV cache.
 
-        Returns ``(cache, reprefill_ids, total_tokens, reused_tokens, used_tail)``.
-        ``used_tail`` tells whether a retained sliding-window tail was installed.
+        Returns ``(cache, reprefill_ids, total_tokens, reused_tokens, used_tail,
+        cold_tokens)``. ``used_tail`` tells whether a retained sliding-window tail
+        was installed. ``cold_tokens`` counts the sink tokens within
+        ``reused_tokens`` that this call prefilled.
         """
         if not segment_ids:
             raise ValueError("segments must be a non-empty list")
@@ -2468,13 +2474,14 @@ class KVSegmentStore:
 
         inner = _unwrap_inkling(model)
         if custom_sink_ids is not None:
-            sink_len, sink_cache = self._get_or_build_custom_sink(
+            sink_len, sink_cache, sink_built = self._get_or_build_custom_sink(
                 inner, tokenizer, model_key, frame, custom_sink_ids
             )
         else:
-            sink_len, sink_cache = self._get_or_build_sink(
+            sink_len, sink_cache, sink_built = self._get_or_build_sink(
                 inner, tokenizer, model_key, frame
             )
+        cold_tokens = sink_len if sink_built else 0
         global_indices = _global_kv_indices(inner)
         global_set = set(global_indices)
         window = _sliding_window_size(inner)
@@ -2580,7 +2587,14 @@ class KVSegmentStore:
             reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
             reused_tokens = sink_len + reused_seg_tokens
             total_tokens = reused_tokens + len(reprefill_ids)
-            return cache, reprefill_ids, total_tokens, reused_tokens, use_tail
+            return (
+                cache,
+                reprefill_ids,
+                total_tokens,
+                reused_tokens,
+                use_tail,
+                cold_tokens,
+            )
 
         if not multi:
             use_tail = tail is not None
@@ -2624,7 +2638,7 @@ class KVSegmentStore:
                         cache[idx] = sink_cloned[idx]
                 _restore_cache(inner, cache)
             total_tokens = sink_len + last_seg.tokens
-            return cache, reprefill_ids, total_tokens, mounted, use_tail
+            return cache, reprefill_ids, total_tokens, mounted, use_tail, cold_tokens
 
         # Invariant: multi-file mounts with separators=True prefill short BF16 KVLink
         # separators between frozen segments so boundary tokens attend causally.
@@ -2649,7 +2663,14 @@ class KVSegmentStore:
                     [] if needed == 0 else seg.tail_ids[-needed:].tolist()
                 ) + sep_ids
                 total_tokens += mounted_seg + len(reprefill_ids)
-                return cache, reprefill_ids, total_tokens, reused_tokens, False
+                return (
+                    cache,
+                    reprefill_ids,
+                    total_tokens,
+                    reused_tokens,
+                    False,
+                    cold_tokens,
+                )
             mounted_seg = _append_global_kv(inner, cache, global_indices, seg, 0)
             reused_tokens += mounted_seg
             _reset_conv_states(cache, global_set)
@@ -2742,7 +2763,7 @@ class KVSegmentStore:
                 mounted_cache, prefix_tokens, reused_prefix = cached_mount
                 from_mounted_cache = True
             else:
-                mounted_cache, reprefill_ids, prefix_tokens, reused_prefix, _ = (
+                mounted_cache, reprefill_ids, prefix_tokens, reused_prefix, _, _ = (
                     self.assemble_cache(
                         inner,
                         tokenizer,
@@ -2766,7 +2787,7 @@ class KVSegmentStore:
                         self._mounted_prefixes.popitem(last=False)
                 from_mounted_cache = True
         elif segment_ids:
-            mounted_cache, reprefill_ids, prefix_tokens, reused_prefix, _ = (
+            mounted_cache, reprefill_ids, prefix_tokens, reused_prefix, _, _ = (
                 self.assemble_cache(
                     inner,
                     tokenizer,
@@ -2781,7 +2802,7 @@ class KVSegmentStore:
             if reprefill_ids:
                 _prefill_tokens(inner, reprefill_ids, mounted_cache)
         else:
-            sink_len, sink_cache = self._get_or_build_sink(
+            sink_len, sink_cache, _ = self._get_or_build_sink(
                 inner, tokenizer, model_key, frame
             )
             mounted_cache = clone_inkling_cache(sink_cache)
@@ -3189,16 +3210,18 @@ class KVSegmentStore:
                 tools=tools,
                 chat_template_kwargs=chat_template_kwargs,
             )
-            cache, reprefill_ids, prefix_tokens, reused_prefix, _ = self.assemble_cache(
-                inner,
-                tokenizer,
-                model_key,
-                segment_ids,
-                frame=frame,
-                trailing_tokens=len(tail_ids),
-                separators=separators,
-                replay_tokens=replay_tokens,
-                custom_sink_ids=prefix_ids,
+            cache, reprefill_ids, prefix_tokens, reused_prefix, _, cold_tokens = (
+                self.assemble_cache(
+                    inner,
+                    tokenizer,
+                    model_key,
+                    segment_ids,
+                    frame=frame,
+                    trailing_tokens=len(tail_ids),
+                    separators=separators,
+                    replay_tokens=replay_tokens,
+                    custom_sink_ids=prefix_ids,
+                )
             )
             # Invariant: mounted segments and sliding-window reprefill run under W_0;
             # optional suffix aLoRA activates only on the chat tail and decode tokens.
@@ -3238,7 +3261,7 @@ class KVSegmentStore:
                 "text": text,
                 "prompt_tokens": prefix_tokens + len(tail_ids),
                 "completion_tokens": len(generated),
-                "cached_tokens": reused_prefix,
+                "cached_tokens": reused_prefix - cold_tokens,
                 "finish_reason": finish_reason,
             }
         finally:

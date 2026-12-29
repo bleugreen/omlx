@@ -12,7 +12,7 @@ from typing import Any, List
 
 from .openai_models import Message
 from .responses_utils import _flush_pending_tool_images
-from .thinking import extract_thinking
+from .thinking import extract_thinking, strip_keep_indent
 
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {
@@ -203,7 +203,7 @@ def clean_special_tokens(text: str, tokenizer: Any = None) -> str:
     """
     if not text:
         return text
-    return _special_tokens_pattern(tokenizer).sub("", text).strip()
+    return strip_keep_indent(_special_tokens_pattern(tokenizer).sub("", text))
 
 
 def remove_special_tokens_preserve_whitespace(text: str, tokenizer: Any = None) -> str:
