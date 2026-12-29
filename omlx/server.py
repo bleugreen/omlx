@@ -6187,6 +6187,7 @@ async def create_chat_completion(
                     _mounted_total,
                     reused_tokens,
                     used_tail,
+                    cold_tokens,
                 ) = await loop.run_in_executor(
                     get_mlx_executor(), rebuild_mounted_cache
                 )
@@ -6214,6 +6215,7 @@ async def create_chat_completion(
             prebuilt_segment_kwargs = {
                 "prebuilt_prompt_cache": mounted_cache,
                 "prebuilt_cached_tokens": reused_tokens,
+                "prebuilt_cold_tokens": cold_tokens,
                 "prebuilt_remaining_tokens": remaining_tokens,
                 "rebuild_mounted_cache": rebuild_mounted_cache,
                 "mounted_cache_key": (

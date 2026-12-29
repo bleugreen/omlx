@@ -22,7 +22,7 @@ _DECODE_MARK_INTERVAL_S = 0.5
 
 # (model, segment IDs, frame, prefix token IDs, whether the stitch used a retained tail)
 MountedCacheKey = tuple[str, tuple[str, ...], str, tuple[int, ...], bool]
-MountCacheBuilder = Callable[[], tuple[list, list[int], int, int, bool]]
+MountCacheBuilder = Callable[[], tuple[list, list[int], int, int, bool, int]]
 DecodeMarks = tuple[tuple[float, int], ...]
 
 
@@ -220,7 +220,7 @@ class Request:
     # Prefix cache fields
     prompt_cache: Optional[List[Any]] = None  # Cached KV state from prefix cache
     cached_tokens: int = 0  # Prefix tokens in KV, including resumed prefill
-    prefill_resumed_tokens: int = 0  # Locally computed tokens retained after a pause
+    prefill_resumed_tokens: int = 0  # cached_tokens computed by this request, not reused
     remaining_tokens: Optional[List[int]] = None  # Tokens still needing processing
     prompt_logits: Any | None = None
 
@@ -359,6 +359,7 @@ class Request:
     bypass_prefix_cache: bool = False
     mounted_cache_key: MountedCacheKey | None = None
     mounted_base_tokens: int = 0
+    mounted_cold_tokens: int = 0  # Sink tokens this request built; survives resets
     rebuild_mounted_cache: MountCacheBuilder | None = None
 
     def __post_init__(self) -> None:
