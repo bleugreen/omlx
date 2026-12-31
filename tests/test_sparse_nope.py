@@ -24,6 +24,7 @@ from omlx.cache.kv_segments import (
     BatchSparseNoPEKVCache,
     SparseNoPEKVCache,
 )
+from omlx.scheduler import _patched_extend_cache, _patched_merge_caches
 
 
 def _reference_page_mean_int8(k_raw: mx.array) -> tuple[np.ndarray, np.ndarray]:
@@ -561,8 +562,6 @@ def test_cuda_segment_server_sparse_nope_codec_parity():
 
 def test_scheduler_concurrent_sparse_plus_sparse_and_mixed_rht_batches(tmp_path):
     """Regression test for concurrent sparse+sparse, sparse+rht_lm, and rht_lm+sparse batches."""
-    from omlx.scheduler import _patched_extend_cache, _patched_merge_caches
-
     mx.random.seed(77)
     model = _FakeGlimmerModel(num_layers=52, dtype=mx.float16)
     mx.eval(model.parameters())
@@ -774,7 +773,7 @@ def test_batch_generator_mismatched_lengths_match_solo(many_page_mounts, names):
 def test_prompt_batch_split_shares_banks_and_isolates_local_kv(many_page_mounts):
     model, mount = many_page_mounts
     batch = _prompt_batch(model, [mount("sparse_a"), mount("sparse_b")], 32)
-    batch.prompt([_SHORT_PROMPT[:], _LONG_PROMPT[:]])
+    batch.prompt([_SHORT_PROMPT[:], _LONG_PROMPT[: len(_SHORT_PROMPT)]])
     original = batch.extract_cache(0)
     keys, values = (mx.array(a) for a in original[19].state)
     offset = original[19].offset
