@@ -1192,6 +1192,12 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
     return cache_obj
 
 
+def _has_sparse_nope_layer(caches: list[Any]) -> bool:
+    return any(
+        isinstance(c, (SparseNoPEKVCache, BatchSparseNoPEKVCache)) for c in caches
+    )
+
+
 def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
     sub_a = getattr(cache_a, "caches", None)
     sub_b = getattr(cache_b, "caches", None)
@@ -1236,7 +1242,7 @@ def _patched_merge_caches(caches):
     # Indexed: zip/enumerate would keep the last donor tuple alive.
     for i in range(len(caches[0])):
         col = [c[i] for c in caches]
-        if any(isinstance(x, (SparseNoPEKVCache, BatchSparseNoPEKVCache)) for x in col):
+        if _has_sparse_nope_layer(col):
             layer = BatchSparseNoPEKVCache.merge(col)
         else:
             if not hasattr(caches[0][i], "merge"):
@@ -9873,7 +9879,7 @@ class Scheduler:
 
     def _cache_list_needs_boundary_snapshot(self, cache_list: list[Any]) -> bool:
         """Return True if any layer cache requires boundary snapshots."""
-        if not cache_list:
+        if not cache_list or _has_sparse_nope_layer(cache_list):
             return False
         return any(
             self._cache_tree_has_stateful_non_sliceable(layer_cache)
@@ -10427,7 +10433,7 @@ class Scheduler:
             expected_tokens=total_tokens,
             request_id=request.request_id,
         )
-        if not snapshot_cache:
+        if not snapshot_cache or _has_sparse_nope_layer(snapshot_cache):
             return
 
         if request.request_id not in self._boundary_cache_snapshots:
@@ -11330,10 +11336,7 @@ class Scheduler:
             - List of dicts with {state, meta_state, class_name, cache_type}
             - ModelCacheConfig with per-layer type information (or None)
         """
-        if not raw_cache or any(
-            isinstance(c, (SparseNoPEKVCache, BatchSparseNoPEKVCache))
-            for c in raw_cache
-        ):
+        if not raw_cache or _has_sparse_nope_layer(raw_cache):
             return [], None
 
         # Build ModelCacheConfig for type information.

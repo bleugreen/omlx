@@ -45,6 +45,10 @@ from omlx.cache.inkling_segments import (  # noqa: E402
     is_inkling_model,
 )
 from omlx.cache.inkling_rht_codec import loop_chain_parents  # noqa: E402
+from omlx.cache.sparse_nope import (  # noqa: E402
+    CODEC_SPARSE_NOPE_K3V2,
+    SparseNoPEKVCache,
+)
 from omlx.engine.base import BaseEngine  # noqa: E402
 from omlx.engine.batched import BatchedEngine  # noqa: E402
 from omlx.engine_core import AsyncEngineCore, EngineConfig  # noqa: E402
@@ -2870,7 +2874,7 @@ class _MountedChatTokenizer(_TinyInklingTokenizer):
         return out + ("<assistant>" if add_generation_prompt else "")
 
 
-def _mounted_muse_chat(monkeypatch, tmp_path):
+def _mounted_muse_chat(monkeypatch, tmp_path, head_dim=64):
     """Serve a tiny sliding + NoPE Muse Glimmer through the real chat route and Scheduler."""
     apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.models.muse_glimmer.config import TextConfig
@@ -2884,7 +2888,7 @@ def _mounted_muse_chat(monkeypatch, tmp_path):
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=64,
+        head_dim=head_dim,
         max_position_embeddings=4096,
         sliding_window=16,
         layer_types=["sliding_attention", "full_attention"],
@@ -3043,9 +3047,16 @@ async def _mounted_chat(
             prompt_ids=list(admitted[-1].prompt_token_ids),
         )
 
-    def segment(path, content, frame="inkling-file-v1", keep_tail=False):
+    def segment(path, content, frame="inkling-file-v1", keep_tail=False, codec=None):
         built, _ = store.build_segment(
-            lm, tok, "tiny-mounted", path, content, frame=frame, keep_tail=keep_tail
+            lm,
+            tok,
+            "tiny-mounted",
+            path,
+            content,
+            frame=frame,
+            keep_tail=keep_tail,
+            codec=codec,
         )
         return built.segment_id
 
@@ -3104,6 +3115,56 @@ async def test_mounted_chat_second_turn_prefills_only_the_new_tokens(
         assert warm.cached_tokens == shared
         assert cold.forwarded - warm.forwarded == shared - mounted
         _assert_same_generation(warm, cold)
+
+
+@pytest.mark.parametrize("requeue", [False, True])
+async def test_mounted_sparse_nope_chat_keeps_its_bank_on_later_turns(
+    monkeypatch, tmp_path, requeue
+):
+    async with _mounted_muse_chat(monkeypatch, tmp_path, head_dim=128) as rig:
+        from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+        segments = [
+            rig.segment(
+                "a.rs",
+                "pub fn salt() -> u32 { SALT } " * 10,
+                codec=CODEC_SPARSE_NOPE_K3V2,
+            )
+        ]
+        extracted = []
+        extract = rig.scheduler._extract_cache_states
+
+        def _recording_extract(raw_cache):
+            extracted.append(extract(raw_cache))
+            return extracted[-1]
+
+        monkeypatch.setattr(rig.scheduler, "_extract_cache_states", _recording_extract)
+
+        first = await rig.chat(segments, _MOUNTED_TURN_1)
+        assert extracted
+        assert all(result == ([], None) for result in extracted)
+
+        forward = LanguageModel.__call__
+        bank_tokens = []
+        pending = [RuntimeError("Memory limit exceeded during prefill")] * requeue
+
+        def _recording_forward(self, inputs, *args, **kwargs):
+            layer = kwargs["cache"][1]
+            assert isinstance(layer, SparseNoPEKVCache)
+            bank_tokens.append(layer.bank.total_tokens)
+            output = forward(self, inputs, *args, **kwargs)
+            if pending:
+                raise pending.pop()
+            return output
+
+        monkeypatch.setattr(LanguageModel, "__call__", _recording_forward)
+        second = await rig.chat(segments, _MOUNTED_TURN_2)
+        assert not pending
+        cold = await rig.chat(segments, _MOUNTED_TURN_2, cache=False)
+
+        assert set(bank_tokens) == {rig.store.get(segments[0]).tokens}
+        assert second.cached_tokens == cold.cached_tokens == first.cached_tokens
+        _assert_same_generation(second, cold)
 
 
 def _drop_sinks(store):

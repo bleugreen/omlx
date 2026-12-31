@@ -29,7 +29,13 @@ from unittest.mock import MagicMock, call, patch
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
-from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
+from mlx_lm.models.cache import (
+    ArraysCache,
+    BatchKVCache,
+    CacheList,
+    KVCache,
+    RotatingKVCache,
+)
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
@@ -38,6 +44,7 @@ from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
+from omlx.cache.sparse_nope import SparseNoPEKVCache
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import MultiLoRALinear
@@ -3547,6 +3554,37 @@ class TestSchedulerBoundarySnapshots:
             assert len(snapshot[1]) == 1
         else:
             assert snapshot == [mock_layer_cache]
+
+    def test_boundary_snapshot_skipped_for_sparse_nope_layers(
+        self, mock_model, mock_tokenizer
+    ):
+        """Sparse NoPE caches are never stored, so no boundary may retain them."""
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        kv = mx.zeros((1, 2, 4, 128))
+        rotating = RotatingKVCache(max_size=8)
+        rotating.update_and_fetch(kv, kv)
+        layers = [SparseNoPEKVCache(MagicMock(), kv, kv), rotating]
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.extract_cache.return_value = {
+            123: (layers, [10, 11, 12, 13])
+        }
+        request = Request(
+            request_id="req-decode",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11]
+        request.num_prompt_tokens = 2
+        request.output_token_ids = [12, 13]
+
+        scheduler._on_prefill_boundary_snapshot("req-prefill", layers, 4)
+        scheduler._maybe_capture_boundary_snapshot(request, 123)
+
+        assert scheduler._boundary_cache_snapshots == {}
 
     def test_boundary_snapshot_skipped_on_speculative_skew(
         self, mock_model, mock_tokenizer
