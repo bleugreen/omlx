@@ -378,6 +378,7 @@ class ChatCompletionRequest(BaseModel):
     enable_thinking: Optional[bool] = None
     segments: Optional[List[str]] = None
     segment_frame: str = "inkling-file-v1"
+    segment_top_k: Optional[int] = Field(default=None, ge=1)
     adapter: Optional[str] = None
     # OpenAI-compatible reasoning depth; forwarded to the chat template.
     # Numbers stay numbers: models like Inkling take a numeric effort

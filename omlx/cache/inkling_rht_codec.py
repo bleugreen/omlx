@@ -74,7 +74,7 @@ _UNPACK_SINK_SOURCE = r"""
 
     const uint h = row / t_tot;
     const uint t = row - h * t_tot;
-    device bfloat* op = out + size_t(row) * 128u + lane * 4u;
+    device T* op = out + size_t(row) * 128u + lane * 4u;
 
     if (t < s_sink) {
         const size_t sb = (size_t(h) * s_sink + t) * 128u + lane * 4u;
@@ -122,10 +122,10 @@ _UNPACK_SINK_SOURCE = r"""
         }
     }
 
-    op[0] = bfloat(z[0]);
-    op[1] = bfloat(z[1]);
-    op[2] = bfloat(z[2]);
-    op[3] = bfloat(z[3]);
+    op[0] = T(z[0]);
+    op[1] = T(z[1]);
+    op[2] = T(z[2]);
+    op[3] = T(z[3]);
 """
 
 _DIRECT8_UNPACK_SINK_SOURCE = r"""
@@ -140,7 +140,7 @@ _DIRECT8_UNPACK_SINK_SOURCE = r"""
 
     const uint h = row / t_tot;
     const uint t = row - h * t_tot;
-    device bfloat* op = out + size_t(row) * 128u + lane * 4u;
+    device T* op = out + size_t(row) * 128u + lane * 4u;
 
     if (t < s_sink) {
         const size_t sb = (size_t(h) * s_sink + t) * 128u + lane * 4u;
@@ -217,10 +217,10 @@ _DIRECT8_UNPACK_SINK_SOURCE = r"""
         }
     }
 
-    op[0] = bfloat(z[0]);
-    op[1] = bfloat(z[1]);
-    op[2] = bfloat(z[2]);
-    op[3] = bfloat(z[3]);
+    op[0] = T(z[0]);
+    op[1] = T(z[1]);
+    op[2] = T(z[2]);
+    op[3] = T(z[3]);
 """
 
 _PACK_SOURCE = r"""
@@ -251,7 +251,7 @@ _PACK_SOURCE = r"""
         if (lane == 0u) alphas[row] = a_h;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            z[j] = float(bfloat(z[j] - a * p[j]));
+            z[j] = float(T(z[j] - a * p[j]));
         }
     }
 
@@ -357,10 +357,13 @@ def _get_kernel():
     return _KERNEL, _DUMMY_F16, _DUMMY_BF16
 
 
+_METAL_RHT_DTYPES = (mx.bfloat16, mx.float16)
+
+
 def _get_pack_kernel():
     if _PACK_KERNEL is None:
         _get_kernel()
-    return _PACK_KERNEL, _DUMMY_BF16
+    return _PACK_KERNEL, _DUMMY_F16, _DUMMY_BF16
 
 
 def _get_direct8_kernel():
@@ -429,11 +432,12 @@ def _pack_rht_tensor(
     sign_f32, sign_mask = _sign_vectors(dim)
     if (
         dim == 128
-        and x.dtype == mx.bfloat16
+        and x.dtype in _METAL_RHT_DTYPES
         and _is_metal_gpu()
-        and (prev is None or prev.dtype == mx.bfloat16)
+        and (prev is None or prev.dtype == x.dtype)
     ):
-        kern, dummy_bf16 = _get_pack_kernel()
+        kern, dummy_f16, dummy_bf16 = _get_pack_kernel()
+        dummy_t = dummy_f16 if x.dtype == mx.float16 else dummy_bf16
         b, h, t, _ = x.shape
         nrows = b * h * t
         pcols = 32 if bits == 2 else 48
@@ -442,11 +446,12 @@ def _pack_rht_tensor(
         packed, norms, alphas = kern(
             inputs=[
                 mx.contiguous(x).reshape(-1),
-                mx.contiguous(prev).reshape(-1) if has_prev else dummy_bf16,
+                mx.contiguous(prev).reshape(-1) if has_prev else dummy_t,
                 sign_mask,
                 mx.array([nrows], dtype=mx.uint32),
             ],
             template=[
+                ("T", x.dtype),
                 ("BITS", bits),
                 ("UNIT_RMS", 1 if unit_rms else 0),
                 ("HAS_PREV", has_prev),
@@ -508,11 +513,13 @@ def _unpack_rht_tensor(
 
     if (
         dim == 128
-        and out_dtype == mx.bfloat16
+        and out_dtype in _METAL_RHT_DTYPES
         and _is_metal_gpu()
-        and (sink is None or sink.dtype == mx.bfloat16)
+        and (sink is None or sink.dtype == out_dtype)
+        and (prev is None or prev.dtype == out_dtype)
     ):
         kernel, dummy_f16, dummy_bf16 = _get_kernel()
+        dummy_t = dummy_f16 if out_dtype == mx.float16 else dummy_bf16
         t_tot = s_sink + t_body
         nrows = b * h * t_tot
         has_norm = 1 if norms is not None else 0
@@ -520,20 +527,25 @@ def _unpack_rht_tensor(
         grid_tgs = (nrows + 3) // 4
         (out,) = kernel(
             inputs=[
-                sink.reshape(-1) if s_sink > 0 else dummy_bf16,
+                sink.reshape(-1) if s_sink > 0 else dummy_t,
                 packed.reshape(-1),
                 lut_arr,
                 sign_mask,
                 norms.reshape(-1) if has_norm else dummy_f16,
-                prev.reshape(-1) if has_prev else dummy_bf16,
+                prev.reshape(-1) if has_prev else dummy_t,
                 alphas.reshape(-1) if has_prev else dummy_f16,
                 mx.array([t_body, s_sink, h], dtype=mx.uint32),
             ],
-            template=[("BITS", bits), ("HAS_NORM", has_norm), ("HAS_PREV", has_prev)],
+            template=[
+                ("T", out_dtype),
+                ("BITS", bits),
+                ("HAS_NORM", has_norm),
+                ("HAS_PREV", has_prev),
+            ],
             grid=(grid_tgs * 128, 1, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(b, h, t_tot, 128)],
-            output_dtypes=[mx.bfloat16],
+            output_dtypes=[out_dtype],
         )
         return out
 
@@ -571,11 +583,13 @@ def _unpack_rht_direct_parts(
         b == 1
         and 2 <= n_segs <= 8
         and dim == 128
-        and out_dtype == mx.bfloat16
-        and sink.dtype == mx.bfloat16
+        and out_dtype in _METAL_RHT_DTYPES
+        and sink.dtype == out_dtype
+        and (prev is None or prev.dtype == out_dtype)
         and _is_metal_gpu()
     ):
         kern, dummy_f16, dummy_bf16 = _get_direct8_kernel()
+        dummy_t = dummy_f16 if out_dtype == mx.float16 else dummy_bf16
         _, sign_mask = _sign_vectors(dim)
         slens = [int(p.shape[2]) for p in p_parts]
         offs = []
@@ -609,13 +623,14 @@ def _unpack_rht_direct_parts(
                 sink.reshape(-1),
                 lut,
                 sign_mask,
-                prev.reshape(-1) if prev is not None else dummy_bf16,
+                prev.reshape(-1) if prev is not None else dummy_t,
                 mx.array(dims_list, dtype=mx.uint32),
                 *ps,
                 *ns,
                 *als,
             ],
             template=[
+                ("T", out_dtype),
                 ("BITS", bits),
                 ("HAS_NORM", 1 if n_parts is not None else 0),
                 ("HAS_PREV", 1 if prev is not None else 0),
@@ -623,7 +638,7 @@ def _unpack_rht_direct_parts(
             grid=(grid_tgs * 128, 1, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(1, h, s_sink + acc, 128)],
-            output_dtypes=[mx.bfloat16],
+            output_dtypes=[out_dtype],
         )
         return out
 

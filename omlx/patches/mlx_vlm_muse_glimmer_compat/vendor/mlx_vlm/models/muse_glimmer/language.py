@@ -95,6 +95,8 @@ def _attention_sdpa(
     gate: Optional[mx.array] = None,
     gate_offset: int = 0,
 ) -> mx.array:
+    if cache is not None and hasattr(cache, "attend_sparse"):
+        return cache.attend_sparse(queries, keys, values, scale=scale)
     plain = isinstance(keys, mx.array) and (
         isinstance(mask, str) or (sliding_window and mask is None)
     )

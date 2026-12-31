@@ -47,10 +47,21 @@ from .inkling_rht_codec import (
     CODEC_MIDLOOP_K322_V2,
     CODEC_RHT_LM_K3V2,
     RHT_CODECS,
+    _pack_rht_tensor,
     loop_chain_parents,
     mount_rht_segments,
     pack_global_kv_rht,
     unpack_segment_rht,
+)
+from .sparse_nope import (
+    CODEC_SPARSE_NOPE_K3V2,
+    SPARSE_NOPE_DEFAULT_TOP_K,
+    SPARSE_NOPE_SKIP_EARLY,
+    BatchSparseNoPEKVCache,
+    SparseNoPEKVCache,
+    active_sparse_nope_indices,
+    build_sparse_nope_layer_banks,
+    compute_page_mean_int8,
 )
 
 DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
@@ -84,6 +95,7 @@ _SUPPORTED_CODECS = frozenset(
         CODEC_RHT_LM_K3V2,
         CODEC_CHAINLOOP_K322_V2,
         CODEC_MIDLOOP_K322_V2,
+        CODEC_SPARSE_NOPE_K3V2,
     }
 )
 _CODEC_VERSIONS = {
@@ -92,6 +104,7 @@ _CODEC_VERSIONS = {
     CODEC_RHT_LM_K3V2: 3,
     CODEC_CHAINLOOP_K322_V2: 4,
     CODEC_MIDLOOP_K322_V2: 5,
+    CODEC_SPARSE_NOPE_K3V2: 6,
 }
 _PREFILL_STEP = 2048
 _QUANT_BITS = 4
@@ -649,7 +662,14 @@ def clone_inkling_cache(cache: list, batch_size: int = 1) -> list:
     """Return a mutable shallow copy of a segment-model cache, optionally batched."""
     cloned = []
     for entry in cache:
-        if _is_rotating_cache(entry):
+        if isinstance(entry, SparseNoPEKVCache):
+            if batch_size == 1:
+                cloned.append(entry.clone())
+            else:
+                cloned.append(BatchSparseNoPEKVCache([entry.clone() for _ in range(batch_size)]))
+        elif isinstance(entry, BatchSparseNoPEKVCache):
+            cloned.append(BatchSparseNoPEKVCache([lane.clone() for lane in entry.lanes]))
+        elif _is_rotating_cache(entry):
             c = type(entry)(max_size=entry.max_size, keep=getattr(entry, "keep", 0))
             c.keys = _repeat_or_keep(entry.keys, batch_size)
             c.values = _repeat_or_keep(entry.values, batch_size)
@@ -683,7 +703,13 @@ def make_shared_prefix_cache(base_cache: list, batch_size: int) -> list:
     """Build a zero-copy read-only view of a single-row Inkling 2 cache for one-shot tail scoring."""
     shared = []
     for entry in base_cache:
-        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+        if isinstance(entry, SparseNoPEKVCache):
+            shared.append(
+                entry.clone()
+                if batch_size == 1
+                else BatchSparseNoPEKVCache([entry.clone() for _ in range(batch_size)])
+            )
+        elif hasattr(entry, "keys") and hasattr(entry, "offset"):
             if entry.keys is None or entry.offset <= 0:
                 shared.append(type(entry)())
             else:
@@ -744,7 +770,9 @@ def _pack_tail_batches(
 def _cache_nbytes(cache: list) -> int:
     total = 0
     for entry in cache:
-        if _is_rotating_cache(entry):
+        if isinstance(entry, (SparseNoPEKVCache, BatchSparseNoPEKVCache)):
+            total += entry.nbytes()
+        elif _is_rotating_cache(entry):
             if entry.keys is not None:
                 total += entry.keys.nbytes + entry.values.nbytes
         elif hasattr(entry, "keys") and hasattr(entry, "offset"):
@@ -1379,6 +1407,8 @@ def _deserialize_segment(meta: dict[str, Any], weights_path: Path) -> KVSegment:
         raise ValueError("kivi2_g64_sink16 requires 1 or 4 quant parts")
     if codec in RHT_CODECS and (k_parts_map is None or v_parts_map is None):
         raise ValueError(f"{codec} requires k_parts and v_parts metadata")
+    if codec == CODEC_SPARSE_NOPE_K3V2 and (k_parts_map is None or v_parts_map is None):
+        raise ValueError(f"{codec} requires k_parts and v_parts metadata")
     arrays = mx.load(str(weights_path))
     # Invariant: materialize on the loading thread so lazy graphs never
     # capture a CPU stream belonging to another thread.
@@ -1416,10 +1446,12 @@ class KVSegmentStore:
         codec: str = DEFAULT_SEGMENT_CODEC,
         max_disk_bytes: int | None = None,
         upstream_url: str | Sequence[str] | None = None,
+        sparse_top_k: int = SPARSE_NOPE_DEFAULT_TOP_K,
     ):
         if codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported KV segment codec: {codec!r}")
         self.codec = codec
+        self.sparse_top_k = max(1, int(sparse_top_k))
         self.max_bytes = (
             _default_store_bytes() if max_bytes is None else max(0, int(max_bytes))
         )
@@ -2200,18 +2232,36 @@ class KVSegmentStore:
             raise ValueError("segment content produced zero tokens")
 
         global_indices = _global_kv_indices(inner)
+        active_indices = (
+            active_sparse_nope_indices(global_indices, SPARSE_NOPE_SKIP_EARLY)
+            if active_codec == CODEC_SPARSE_NOPE_K3V2
+            else global_indices
+        )
         try:
             if not keep_tail and len(file_ids) <= _PREFILL_STEP:
                 work_cache = make_pack_cache(sink_cache, batch_size=1)
                 _prefill_hidden_only(
-                    inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache, global_indices
+                    inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache, active_indices
                 )
             else:
                 work_cache = clone_inkling_cache(sink_cache)
                 _prefill_hidden_only(inner, mx.array(file_ids, dtype=mx.int32)[None], work_cache)
             global_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
             to_eval: list[Any] = []
-            if active_codec in RHT_CODECS:
+            if active_codec == CODEC_SPARSE_NOPE_K3V2:
+                for kv_idx in active_indices:
+                    c = work_cache[kv_idx]
+                    k_raw = mx.contiguous(c.keys[..., sink_len : c.offset, :])
+                    v_raw = mx.contiguous(c.values[..., sink_len : c.offset, :])
+                    k_packed, k_norms = _pack_rht_tensor(k_raw, 3, unit_rms=False)
+                    (v_packed,) = _pack_rht_tensor(v_raw, 2, unit_rms=True)
+                    k_mean_q, k_mean_s = compute_page_mean_int8(k_raw)
+                    qk = (k_packed, k_norms, k_mean_q, k_mean_s)
+                    qv = (v_packed,)
+                    global_kv[kv_idx] = (qk, qv)
+                    to_eval.extend(qk)
+                    to_eval.extend(qv)
+            elif active_codec in RHT_CODECS:
                 raw_kv: dict[int, tuple[mx.array, mx.array]] = {}
                 for kv_idx in global_indices:
                     c = work_cache[kv_idx]
@@ -2339,6 +2389,11 @@ class KVSegmentStore:
             inner, tokenizer, model_key, frame
         )
         global_indices = _global_kv_indices(inner)
+        active_indices = (
+            active_sparse_nope_indices(global_indices, SPARSE_NOPE_SKIP_EARLY)
+            if active_codec == CODEC_SPARSE_NOPE_K3V2
+            else global_indices
+        )
         chain_parents = (
             loop_chain_parents(inner, global_indices, codec=active_codec)
             if active_codec in RHT_CODECS
@@ -2376,35 +2431,63 @@ class KVSegmentStore:
                     padded[row, : len(p[4])] = p[4]
                 work_cache = make_pack_cache(sink_cache, batch_size=b)
                 _prefill_hidden_only(
-                    inner, mx.array(padded), work_cache, global_indices
+                    inner, mx.array(padded), work_cache, active_indices
                 )
                 raw_kv = {
                     kv_idx: (
                         mx.contiguous(work_cache[kv_idx].keys[..., sink_len : sink_len + max_len, :]),
                         mx.contiguous(work_cache[kv_idx].values[..., sink_len : sink_len + max_len, :]),
                     )
-                    for kv_idx in global_indices
+                    for kv_idx in active_indices
                 }
-                if active_codec in RHT_CODECS:
-                    packed_batch = pack_global_kv_rht(
-                        raw_kv, global_indices, active_codec, chain_parents
-                    )
-                else:
+                if active_codec == CODEC_SPARSE_NOPE_K3V2:
                     packed_batch = {
-                        kv_idx: _pack_kv(k, v, active_codec)
+                        kv_idx: (
+                            _pack_rht_tensor(k, 3, unit_rms=False),
+                            _pack_rht_tensor(v, 2, unit_rms=True),
+                        )
                         for kv_idx, (k, v) in raw_kv.items()
                     }
-                per_file_kvs: list[dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]]] = []
-                to_eval: list[mx.array] = []
-                for row, length in enumerate(lengths):
-                    f_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
-                    for kv_idx, (qk, qv) in packed_batch.items():
-                        fk = tuple(mx.contiguous(a[row : row + 1, :, :length, :]) for a in qk)
-                        fv = tuple(mx.contiguous(a[row : row + 1, :, :length, :]) for a in qv)
-                        f_kv[kv_idx] = (fk, fv)
-                        to_eval.extend(fk)
-                        to_eval.extend(fv)
-                    per_file_kvs.append(f_kv)
+                    per_file_kvs: list[dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]]] = []
+                    to_eval: list[mx.array] = []
+                    for row, length in enumerate(lengths):
+                        f_kv: dict[int, tuple[tuple[mx.array, ...], tuple[mx.array, ...]]] = {}
+                        for kv_idx in active_indices:
+                            (kp_b, kn_b), (vp_b,) = packed_batch[kv_idx]
+                            k_raw_row = mx.contiguous(raw_kv[kv_idx][0][row : row + 1, :, :length, :])
+                            kmq, kms = compute_page_mean_int8(k_raw_row)
+                            fk = (
+                                mx.contiguous(kp_b[row : row + 1, :, :length, :]),
+                                mx.contiguous(kn_b[row : row + 1, :, :length, :]),
+                                kmq,
+                                kms,
+                            )
+                            fv = (mx.contiguous(vp_b[row : row + 1, :, :length, :]),)
+                            f_kv[kv_idx] = (fk, fv)
+                            to_eval.extend(fk)
+                            to_eval.extend(fv)
+                        per_file_kvs.append(f_kv)
+                else:
+                    if active_codec in RHT_CODECS:
+                        packed_batch = pack_global_kv_rht(
+                            raw_kv, global_indices, active_codec, chain_parents
+                        )
+                    else:
+                        packed_batch = {
+                            kv_idx: _pack_kv(k, v, active_codec)
+                            for kv_idx, (k, v) in raw_kv.items()
+                        }
+                    per_file_kvs = []
+                    to_eval = []
+                    for row, length in enumerate(lengths):
+                        f_kv = {}
+                        for kv_idx, (qk, qv) in packed_batch.items():
+                            fk = tuple(mx.contiguous(a[row : row + 1, :, :length, :]) for a in qk)
+                            fv = tuple(mx.contiguous(a[row : row + 1, :, :length, :]) for a in qv)
+                            f_kv[kv_idx] = (fk, fv)
+                            to_eval.extend(fk)
+                            to_eval.extend(fv)
+                        per_file_kvs.append(f_kv)
                 mx.eval(to_eval)
                 for (orig_idx, seg_id, path, _, file_ids), f_kv in zip(
                     batch_items, per_file_kvs, strict=True
@@ -2448,6 +2531,7 @@ class KVSegmentStore:
         separators: bool = False,
         replay_tokens: int = 0,
         custom_sink_ids: list[int] | None = None,
+        sparse_top_k: int | None = None,
     ) -> tuple[list, list[int], int, int, bool, int]:
         """Stitch segments into a NoPE KV cache.
 
@@ -2501,10 +2585,44 @@ class KVSegmentStore:
             to_eval: list[mx.array] = []
             reused_seg_tokens = sum(seg.tokens for seg in segments) - trim
             first_codec = segments[0].codec
+            uniform_sparse_nope = (
+                first_codec == CODEC_SPARSE_NOPE_K3V2
+                and all(seg.codec == CODEC_SPARSE_NOPE_K3V2 for seg in segments)
+            )
             uniform_rht = first_codec in RHT_CODECS and all(
                 seg.codec == first_codec for seg in segments
             )
-            if uniform_rht:
+            if uniform_sparse_nope:
+                active_indices = active_sparse_nope_indices(
+                    global_indices, SPARSE_NOPE_SKIP_EARLY
+                )
+                banks = build_sparse_nope_layer_banks(
+                    segments, active_indices, trim_last=trim
+                )
+                top_k_eff = (
+                    self.sparse_top_k
+                    if sparse_top_k is None
+                    else max(1, int(sparse_top_k))
+                )
+                for kv_idx in active_indices:
+                    bank = banks[kv_idx]
+                    sink_k = sink_cache[kv_idx].keys[..., :sink_len, :]
+                    sink_v = sink_cache[kv_idx].values[..., :sink_len, :]
+                    cache[kv_idx] = SparseNoPEKVCache(
+                        bank, sink_k, sink_v, top_k=top_k_eff
+                    )
+                    to_eval.extend(
+                        (
+                            bank.k_packed,
+                            bank.k_norms,
+                            bank.v_packed,
+                            bank.k_mean_q,
+                            bank.k_mean_s,
+                            bank.page_base,
+                            bank.page_len,
+                        )
+                    )
+            elif uniform_rht:
                 mounted_rht, to_eval = mount_rht_segments(
                     sink_cache,
                     sink_len,
@@ -3200,6 +3318,7 @@ class KVSegmentStore:
         replay_tokens: int = 0,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
+        sparse_top_k: int | None = None,
     ) -> dict[str, Any]:
         """Generate a chat completion over stitched NoPE KV segments."""
         try:
@@ -3221,6 +3340,7 @@ class KVSegmentStore:
                     separators=separators,
                     replay_tokens=replay_tokens,
                     custom_sink_ids=prefix_ids,
+                    sparse_top_k=sparse_top_k,
                 )
             )
             # Invariant: mounted segments and sliding-window reprefill run under W_0;

@@ -5258,6 +5258,7 @@ async def _create_inkling_segment_chat_completion(request: ChatCompletionRequest
                 adapter=adapter_obj,
                 tools=template_tools,
                 chat_template_kwargs=merged_ct_kwargs or None,
+                sparse_top_k=request.segment_top_k,
             )
 
         try:
@@ -6179,6 +6180,7 @@ async def create_chat_completion(
                 frame=request.segment_frame,
                 trailing_tokens=len(tail_ids),
                 custom_sink_ids=prefix_ids,
+                sparse_top_k=request.segment_top_k,
             )
             loop = asyncio.get_running_loop()
             try:
@@ -6213,19 +6215,31 @@ async def create_chat_completion(
                 if hasattr(prepared_prompt, "_replace")
                 else (tail_text, full_prompt_ids)
             )
+            mounted_cache_key = (
+                (
+                    resolved_model,
+                    tuple(segment_ids),
+                    request.segment_frame,
+                    tuple(prefix_ids),
+                    f"top_k={request.segment_top_k}",
+                    used_tail,
+                )
+                if request.segment_top_k is not None
+                else (
+                    resolved_model,
+                    tuple(segment_ids),
+                    request.segment_frame,
+                    tuple(prefix_ids),
+                    used_tail,
+                )
+            )
             prebuilt_segment_kwargs = {
                 "prebuilt_prompt_cache": mounted_cache,
                 "prebuilt_cached_tokens": reused_tokens,
                 "prebuilt_cold_tokens": cold_tokens,
                 "prebuilt_remaining_tokens": remaining_tokens,
                 "rebuild_mounted_cache": rebuild_mounted_cache,
-                "mounted_cache_key": (
-                    resolved_model,
-                    tuple(segment_ids),
-                    request.segment_frame,
-                    tuple(prefix_ids),
-                    used_tail,
-                ),
+                "mounted_cache_key": mounted_cache_key,
             }
 
         validate_context_window(num_prompt_tokens, request.model)
