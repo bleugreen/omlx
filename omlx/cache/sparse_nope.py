@@ -878,6 +878,12 @@ class SparseNoPEKVCache:
         self.offset -= trimmed
         return trimmed
 
+    def trim_rows(self, counts: Sequence[int]) -> int:
+        drops = [int(n) for n in counts]
+        if len(drops) != 1:
+            return 0
+        return self.trim(drops[0])
+
     def is_trimmable(self) -> bool:
         return True
 
@@ -1015,6 +1021,16 @@ class BatchSparseNoPEKVCache:
 
     def trim(self, n: int) -> int:
         return min((lane.trim(n) for lane in self.lanes), default=0)
+
+    def trim_rows(self, counts: Sequence[int]) -> int:
+        drops = [int(n) for n in counts]
+        if not drops or len(drops) != len(self.lanes):
+            return 0
+        for lane, n in zip(self.lanes, drops):
+            want = max(0, n)
+            if lane.trim(want) != want:
+                return 0
+        return max(drops)
 
     def is_trimmable(self) -> bool:
         return True

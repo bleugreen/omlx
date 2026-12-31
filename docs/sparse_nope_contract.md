@@ -16,11 +16,11 @@ Canonical serving specification for Muse Glimmer / Instinct-1 sparse NoPE KV seg
 
 ## 2. Per-File Storage Layout (Content-Addressed)
 
-Each file segment (`segment_id = sha256(model_key, frame, path, content, "sparse_nope_k3v2")`) stores, for each of the 9 active global layers (`L19..L51`):
+Each file segment (`segment_id = sha256(model_key, checkpoint_fingerprint, frame, "sparse_nope_k3v2", canonical_path, content)`) — where `checkpoint_fingerprint` hashes `(weights_hash, quant_spec, tokenizer_hash)` and `canonical_path` normalizes separators/`./` — stores, for each of the 9 active global layers (`L19..L51`), identically in both `KVSegmentStore` (Apple Silicon) and `cuda_segment_server.py` (Spark `:8010`):
 
 - `k.{layer}.0` — `k_packed`: `uint8 [1, 2, L, 48]` (3-bit RHT Lloyd-Max K, `SIGN_SEED = 12345`)
 - `k.{layer}.1` — `k_norms`: `float16 [1, 2, L, 1]` (per-token RMS scale)
-- `k.{layer}.2` — `k_mean_q`: `int8 [1, 2, P, 128]` (pre-RHT symmetric INT8 page mean, `P = ceil(L / 64)`)
+- `k.{layer}.2` — `k_mean_q`: `int8 [1, 2, P, 128]` (pre-RHT **raw** symmetric INT8 page mean — do **not** L2-normalize `k_mean`, `P = ceil(L / 64)`)
 - `k.{layer}.3` — `k_mean_s`: `float16 [1, 2, P, 1]` (per-page symmetric scale)
 - `v.{layer}.0` — `v_packed`: `uint8 [1, 2, L, 32]` (2-bit RHT Lloyd-Max V, unit-RMS)
 

@@ -351,3 +351,208 @@ def test_kv_segment_store_sparse_nope_9layer_l19_l51_and_disk_roundtrip(tmp_path
     batched.filter([1])
     single = batched.to_singleton()
     assert isinstance(single, SparseNoPEKVCache)
+
+
+def test_batch_sparse_nope_trim_rows_ragged():
+    """Verify BatchSparseNoPEKVCache.trim_rows handles concurrent ragged DFlash rollbacks."""
+    mx.random.seed(99)
+    k = mx.random.normal((1, 2, 128, 128)).astype(mx.float16)
+    v = mx.random.normal((1, 2, 128, 128)).astype(mx.float16)
+    kp, kn = rc._pack_rht_tensor(k, 3, unit_rms=False)
+    (vp,) = rc._pack_rht_tensor(v, 2, unit_rms=True)
+    kmq, kms = sn.compute_page_mean_int8(k)
+    mx.eval(kp, kn, vp, kmq, kms)
+    bank = sn.SparseNoPELayerBank(
+        k_packed=kp[0],
+        k_norms=kn[0, :, :, 0],
+        v_packed=vp[0],
+        k_mean_q=kmq[0],
+        k_mean_s=kms[0, :, :, 0],
+        page_base=mx.array([0, 64], dtype=mx.uint32),
+        page_len=mx.array([64, 64], dtype=mx.uint16),
+        total_tokens=128,
+        total_pages=2,
+    )
+    sink_k = mx.random.normal((1, 2, 10, 128)).astype(mx.float16)
+    sink_v = mx.random.normal((1, 2, 10, 128)).astype(mx.float16)
+    mx.eval(sink_k, sink_v)
+
+    lanes = [SparseNoPEKVCache(bank, sink_k, sink_v, top_k=2) for _ in range(3)]
+    batched = BatchSparseNoPEKVCache(lanes)
+    upd_k = mx.random.normal((3, 2, 8, 128)).astype(mx.float16)
+    upd_v = mx.random.normal((3, 2, 8, 128)).astype(mx.float16)
+    batched.update_and_fetch(upd_k, upd_v)
+    assert batched.offset.tolist() == [18, 18, 18]
+
+    # Ragged rollback: lane 0 drops 5, lane 1 drops 0, lane 2 drops 2 -> returns max(drops) == 5
+    assert batched.trim_rows([5, 0, 2]) == 5
+    assert batched.offset.tolist() == [13, 18, 16]
+
+    # Mismatched count length or over-trim fails cleanly (returns 0 != max(drops))
+    assert batched.trim_rows([1, 1]) == 0
+    assert batched.trim_rows([999, 0, 0]) == 0
+
+    # Singleton SparseNoPEKVCache.trim_rows
+    solo = SparseNoPEKVCache(bank, sink_k, sink_v, top_k=2)
+    assert solo.trim_rows([3]) == 3
+    assert solo.offset == 7
+    assert solo.trim_rows([1, 2]) == 0
+
+
+def test_assemble_cache_sparse_nope_cross_thread_eval(tmp_path):
+    """Ensure assemble_cache leaves zero unevaluated arrays across executor->scheduler threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    mx.random.seed(123)
+    model = _FakeGlimmerModel(num_layers=52, dtype=mx.float16)
+    mx.eval(model.parameters())
+    tok = _FakeTokenizer()
+    store = KVSegmentStore(
+        max_bytes=256 * 1024**2,
+        disk_dir=tmp_path / "segs",
+        codec=CODEC_SPARSE_NOPE_K3V2,
+        sparse_top_k=3,
+    )
+
+    def _pack_and_mount():
+        seg, _ = store.build_segment(
+            model,
+            tok,
+            "glimmer-thread",
+            "src/mod.rs",
+            "fn thread_safe() -> usize { 42 }\n" * 6,
+            codec=CODEC_SPARSE_NOPE_K3V2,
+        )
+        return store.assemble_cache(
+            model, tok, "glimmer-thread", [seg.segment_id], sparse_top_k=2
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cache, _, _, _, _, _ = pool.submit(_pack_and_mount).result()
+
+    # Running model forward on a different thread (main thread) must succeed without
+    # `There is no Stream(gpu, N) in current thread` on either L3..L15 or L19..L51.
+    out = model(mx.array([[5, 6, 7]], dtype=mx.int32), cache=cache)
+    mx.eval(out)
+    assert out.shape == (1, 3, 64)
+
+    # Also verify separators=True rejects sparse_nope_k3v2 cleanly instead of KeyError
+    seg_id = next(iter(store._segments))
+    with pytest.raises(ValueError, match="separators=True"):
+        store.assemble_cache(
+            model, tok, "glimmer-thread", [seg_id], separators=True
+        )
+
+
+def test_checkpoint_fingerprint_and_canonical_digest_parity(tmp_path):
+    """Verify checkpoint_fingerprint and canonical path hashing match across Studio & Spark."""
+    import json
+    from omlx.cache import cuda_segment_server as css
+    from omlx.cache.inkling_segments import (
+        _segment_digest,
+        compute_checkpoint_fingerprint,
+    )
+
+    ckpt_dir = tmp_path / "model"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "muse_glimmer",
+                "quantization": {"bits": 4, "group_size": 64},
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ckpt_dir / "tokenizer.json").write_text('{"version":"1.0","vocab":{}}', encoding="utf-8")
+    mx.save_safetensors(
+        str(ckpt_dir / "model-00001-of-00001.safetensors"),
+        {"w": mx.zeros((64, 64), dtype=mx.float16)},
+    )
+
+    fp_studio = compute_checkpoint_fingerprint(ckpt_dir)
+    fp_spark = css.compute_checkpoint_fingerprint(ckpt_dir)
+    assert len(fp_studio) == 64
+    assert fp_studio == fp_spark
+
+    # Canonical path normalization + parity with cuda_segment_server.segment_digest
+    d1 = _segment_digest(
+        "glimmer",
+        "inkling-file-v1",
+        "./src//sub/../main.rs",
+        "fn main() {}",
+        CODEC_SPARSE_NOPE_K3V2,
+        checkpoint_fingerprint=fp_studio,
+    )
+    d2 = css.segment_digest(
+        "glimmer",
+        "inkling-file-v1",
+        "src/main.rs",
+        "fn main() {}",
+        css.CODEC_SPARSE_NOPE_K3V2,
+        checkpoint_fingerprint=fp_spark,
+    )
+    assert d1 == d2
+
+    # Changing fp16_activations changes fingerprint
+    fp_fp16 = compute_checkpoint_fingerprint(ckpt_dir, fp16_activations=True)
+    assert fp_fp16 != fp_studio
+
+    # Changing weight values with IDENTICAL shape/size/header (e.g. LoRA merge) changes fingerprint
+    mx.save_safetensors(
+        str(ckpt_dir / "model-00001-of-00001.safetensors"),
+        {"w": mx.ones((64, 64), dtype=mx.float16)},
+    )
+    fp_lora = compute_checkpoint_fingerprint(ckpt_dir)
+    assert fp_lora != fp_studio
+
+    # Changing tokenizer changes fingerprint
+    (ckpt_dir / "tokenizer.json").write_text('{"version":"1.1","vocab":{}}', encoding="utf-8")
+    fp_tok = compute_checkpoint_fingerprint(ckpt_dir)
+    assert fp_tok != fp_lora
+
+    # Changing quant_spec changes fingerprint
+    (ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "muse_glimmer",
+                "quantization": {"bits": 3, "group_size": 64},
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    fp_quant = compute_checkpoint_fingerprint(ckpt_dir)
+    assert fp_quant != fp_tok
+
+
+def test_cuda_segment_server_sparse_nope_codec_parity():
+    """Verify Spark cuda_segment_server packs sparse_nope_k3v2 bit-identically to oMLX."""
+    from omlx.cache import cuda_segment_server as css
+
+    assert css.CODEC_SPARSE_NOPE_K3V2 in css._SUPPORTED_CODECS
+    assert css._CODEC_VERSIONS[css.CODEC_SPARSE_NOPE_K3V2] == 6
+
+    global_indices = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]
+    assert css._active_sparse_nope_indices(global_indices) == [
+        19, 23, 27, 31, 35, 39, 43, 47, 51
+    ]
+
+    mx.random.seed(2026)
+    k = mx.random.normal((1, 2, 137, 128)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 137, 128)).astype(mx.bfloat16)
+    mx.eval(k, v)
+
+    qk_cuda, qv_cuda = css._pack_kv(k, v, css.CODEC_SPARSE_NOPE_K3V2)
+    kp_ref, kn_ref = rc._pack_rht_tensor(k, 3, unit_rms=False)
+    kmq_ref, kms_ref = sn.compute_page_mean_int8(k)
+    (vp_ref,) = rc._pack_rht_tensor(v, 2, unit_rms=True)
+    mx.eval(*qk_cuda, *qv_cuda, kp_ref, kn_ref, kmq_ref, kms_ref, vp_ref)
+
+    assert len(qk_cuda) == 4 and len(qv_cuda) == 1
+    assert bool(mx.all(qk_cuda[0] == kp_ref))
+    assert bool(mx.all(qk_cuda[1] == kn_ref))
+    assert bool(mx.all(qk_cuda[2] == kmq_ref))
+    assert bool(mx.all(qk_cuda[3] == kms_ref))
+    assert bool(mx.all(qv_cuda[0] == vp_ref))

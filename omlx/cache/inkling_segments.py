@@ -10,7 +10,9 @@ import io
 import json
 import logging
 import os
+import posixpath
 import re
+import struct
 import tempfile
 import threading
 from collections import OrderedDict
@@ -632,12 +634,198 @@ def _sample_next_token(logits: mx.array, temperature: float, top_p: float) -> in
     return int(mx.random.categorical(mx.log(mx.maximum(probs, 1e-12))).item())
 
 
+_CHECKPOINT_FP_LOCK = threading.Lock()
+_CHECKPOINT_FP_CACHE: dict[tuple[Any, ...], str] = {}
+_WEIGHT_SAMPLE_BYTES = 65536
+_TOKENIZER_FILES = (
+    "added_tokens.json",
+    "chat_template.jinja",
+    "merges.txt",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "vocab.json",
+)
+
+
+def _canonical_segment_path(path: str) -> str:
+    if not path:
+        return ""
+    norm = posixpath.normpath(path.replace("\\", "/"))
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _extract_quant_spec(cfg: dict[str, Any], *, fp16_activations: bool) -> str:
+    keys = (
+        "model_type",
+        "quantization",
+        "quantization_config",
+        "trellis",
+        "torch_dtype",
+        "dtype",
+    )
+    spec: dict[str, Any] = {
+        k: cfg[k] for k in keys if k in cfg and cfg[k] is not None
+    }
+    text_cfg = cfg.get("text_config")
+    if isinstance(text_cfg, dict):
+        text_spec = {
+            k: text_cfg[k] for k in keys if k in text_cfg and text_cfg[k] is not None
+        }
+        if text_spec:
+            spec["text_config"] = text_spec
+    if fp16_activations:
+        spec["fp16_activations"] = True
+    return json.dumps(spec, sort_keys=True, separators=(",", ":"))
+
+
+def compute_checkpoint_fingerprint(
+    model_dir: str | Path | None,
+    *,
+    fp16_activations: bool = False,
+) -> str:
+    """Compute a fast, deterministic checkpoint fingerprint from a model directory.
+
+    Folds ``weights_hash`` (weight manifest + safetensors headers + start/mid/end
+    payload samples so fine-tunes/LoRA merges with identical tensor shapes always
+    differ), ``quant_spec`` (quantization/trellis/dtype config + activation recast),
+    and ``tokenizer_hash`` (tokenizer & chat-template files) into one SHA-256 hex ID.
+    Returns ``""`` if ``model_dir`` is not an existing directory on disk.
+    """
+    if not model_dir:
+        return ""
+    root = Path(model_dir).expanduser()
+    if not root.is_dir():
+        return ""
+    try:
+        resolved = root.resolve()
+    except OSError:
+        resolved = root
+
+    cfg_path = resolved / "config.json"
+    cfg_stat = cfg_path.stat() if cfg_path.is_file() else None
+    weight_files = sorted(
+        p
+        for p in resolved.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.suffix == ".safetensors"
+    )
+    if not weight_files:
+        weight_files = sorted(
+            p
+            for p in resolved.iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix in {".npz", ".bin", ".gguf"}
+        )
+    index_path = resolved / "model.safetensors.index.json"
+    index_stat = index_path.stat() if index_path.is_file() else None
+    tok_files = [
+        resolved / name
+        for name in _TOKENIZER_FILES
+        if (resolved / name).is_file()
+    ]
+
+    cache_key = (
+        str(resolved),
+        bool(fp16_activations),
+        None if cfg_stat is None else (cfg_stat.st_size, cfg_stat.st_mtime_ns),
+        None if index_stat is None else (index_stat.st_size, index_stat.st_mtime_ns),
+        tuple((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in weight_files),
+        tuple((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in tok_files),
+    )
+    with _CHECKPOINT_FP_LOCK:
+        cached = _CHECKPOINT_FP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    # 1. quant_spec
+    cfg_obj: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg_obj = loaded
+        except (OSError, ValueError):
+            cfg_obj = {}
+    quant_spec = _extract_quant_spec(cfg_obj, fp16_activations=fp16_activations)
+
+    # 2. weights_hash
+    wh = hashlib.sha256()
+    if index_path.is_file():
+        try:
+            idx_bytes = index_path.read_bytes()
+            wh.update(b"index:")
+            wh.update(len(idx_bytes).to_bytes(8, "little"))
+            wh.update(idx_bytes)
+        except OSError:
+            pass
+    for wf in weight_files:
+        try:
+            size = wf.stat().st_size
+            name_b = wf.name.encode("utf-8")
+            wh.update(len(name_b).to_bytes(8, "little"))
+            wh.update(name_b)
+            wh.update(size.to_bytes(8, "little"))
+            with wf.open("rb") as f:
+                data_start = 0
+                if wf.suffix == ".safetensors" and size >= 8:
+                    hdr_len = struct.unpack("<Q", f.read(8))[0]
+                    if hdr_len <= min(size - 8, 64 * 1024 * 1024):
+                        wh.update(hdr_len.to_bytes(8, "little"))
+                        wh.update(f.read(hdr_len))
+                        data_start = 8 + hdr_len
+                payload_len = max(0, size - data_start)
+                if payload_len > 0:
+                    sample_offsets = [data_start]
+                    if payload_len > _WEIGHT_SAMPLE_BYTES:
+                        mid = data_start + max(0, (payload_len - _WEIGHT_SAMPLE_BYTES) // 2)
+                        end = data_start + max(0, payload_len - _WEIGHT_SAMPLE_BYTES)
+                        sample_offsets.extend((mid, end))
+                    for off in sample_offsets:
+                        f.seek(off)
+                        chunk = f.read(_WEIGHT_SAMPLE_BYTES)
+                        wh.update(off.to_bytes(8, "little"))
+                        wh.update(len(chunk).to_bytes(8, "little"))
+                        wh.update(chunk)
+        except OSError:
+            continue
+    weights_hash = wh.hexdigest()
+
+    # 3. tokenizer_hash
+    th = hashlib.sha256()
+    for tf in tok_files:
+        try:
+            raw = tf.read_bytes()
+            name_b = tf.name.encode("utf-8")
+            th.update(len(name_b).to_bytes(8, "little"))
+            th.update(name_b)
+            th.update(len(raw).to_bytes(8, "little"))
+            th.update(raw)
+        except OSError:
+            continue
+    tokenizer_hash = th.hexdigest()
+
+    fp = hashlib.sha256()
+    for part in ("ckpt-v1", weights_hash, quant_spec, tokenizer_hash):
+        encoded = part.encode("utf-8")
+        fp.update(len(encoded).to_bytes(8, "little"))
+        fp.update(encoded)
+    digest = fp.hexdigest()
+    with _CHECKPOINT_FP_LOCK:
+        _CHECKPOINT_FP_CACHE[cache_key] = digest
+    return digest
+
+
 def _segment_digest(
     model_key: str,
     frame: str,
     path: str,
     content: str,
     codec: str = DEFAULT_SEGMENT_CODEC,
+    checkpoint_fingerprint: str = "",
 ) -> str:
     digest = hashlib.sha256()
     codec_parts = (
@@ -645,7 +833,11 @@ def _segment_digest(
         if codec == CODEC_AFFINE4_G64
         else (codec,)
     )
-    for part in (model_key, frame, *codec_parts, path, content):
+    canonical_path = _canonical_segment_path(path)
+    parts = [model_key, frame, *codec_parts, canonical_path, content]
+    if checkpoint_fingerprint:
+        parts.insert(1, checkpoint_fingerprint)
+    for part in parts:
         encoded = part.encode("utf-8")
         digest.update(len(encoded).to_bytes(8, "little"))
         digest.update(encoded)
@@ -1347,6 +1539,7 @@ class KVSegment:
     tail_ids: np.ndarray
     kv_bytes: int
     codec: str = DEFAULT_SEGMENT_CODEC
+    checkpoint_fingerprint: str = ""
     tail: dict[int, tuple[str, Any, tuple]] | None = None
     tail_bytes: int = 0
 
@@ -1359,7 +1552,7 @@ InklingSegment = KVSegment
 
 
 def _segment_meta_dict(seg: KVSegment) -> dict[str, Any]:
-    return {
+    meta = {
         "segment_id": seg.segment_id,
         "model_key": seg.model_key,
         "frame": seg.frame,
@@ -1372,6 +1565,9 @@ def _segment_meta_dict(seg: KVSegment) -> dict[str, Any]:
         "k_parts": {str(idx): len(qk) for idx, (qk, _) in seg.global_kv.items()},
         "v_parts": {str(idx): len(qv) for idx, (_, qv) in seg.global_kv.items()},
     }
+    if seg.checkpoint_fingerprint:
+        meta["checkpoint_fingerprint"] = seg.checkpoint_fingerprint
+    return meta
 
 
 def _segment_arrays_dict(seg: KVSegment) -> dict[str, mx.array]:
@@ -1433,6 +1629,7 @@ def _deserialize_segment(meta: dict[str, Any], weights_path: Path) -> KVSegment:
         tail_ids=tail_ids,
         kv_bytes=kv_bytes,
         codec=codec,
+        checkpoint_fingerprint=str(meta.get("checkpoint_fingerprint") or ""),
     )
 
 
@@ -2211,13 +2408,29 @@ class KVSegmentStore:
         frame: str = DEFAULT_SEGMENT_FRAME,
         keep_tail: bool = False,
         codec: str | None = None,
+        checkpoint_fingerprint: str | None = None,
     ) -> tuple[KVSegment, bool]:
         """Build or reuse a content-addressed global NoPE KV segment."""
         inner = _unwrap_inkling(model)
         active_codec = self.codec if codec is None else codec
         if active_codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported Inkling segment codec: {active_codec!r}")
-        seg_id = _segment_digest(model_key, frame, path, content, active_codec)
+        ckpt_fp = (
+            str(checkpoint_fingerprint)
+            if checkpoint_fingerprint is not None
+            else str(
+                getattr(model, "_omlx_checkpoint_fingerprint", "")
+                or getattr(inner, "_omlx_checkpoint_fingerprint", "")
+            )
+        )
+        seg_id = _segment_digest(
+            model_key,
+            frame,
+            path,
+            content,
+            active_codec,
+            checkpoint_fingerprint=ckpt_fp,
+        )
         existing = self.get(seg_id)
         if existing is not None and (not keep_tail or existing.tail is not None):
             return existing, False
@@ -2311,6 +2524,7 @@ class KVSegmentStore:
                 tail_ids=np.asarray(file_ids[-window:], dtype=np.int32),
                 kv_bytes=kv_bytes,
                 codec=active_codec,
+                checkpoint_fingerprint=ckpt_fp,
                 tail=tail,
                 tail_bytes=tail_bytes,
             )
@@ -2330,6 +2544,7 @@ class KVSegmentStore:
         frame: str = DEFAULT_SEGMENT_FRAME,
         keep_tail: bool = False,
         codec: str | None = None,
+        checkpoint_fingerprint: str | None = None,
         max_batch: int = _MAX_PACK_BATCH,
         token_budget: int = _PACK_TOKEN_BUDGET,
     ) -> list[tuple[KVSegment, bool]]:
@@ -2340,6 +2555,14 @@ class KVSegmentStore:
         active_codec = self.codec if codec is None else codec
         if active_codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported KV segment codec: {active_codec!r}")
+        ckpt_fp = (
+            str(checkpoint_fingerprint)
+            if checkpoint_fingerprint is not None
+            else str(
+                getattr(model, "_omlx_checkpoint_fingerprint", "")
+                or getattr(inner, "_omlx_checkpoint_fingerprint", "")
+            )
+        )
         if keep_tail or len(items) == 1:
             return [
                 self.build_segment(
@@ -2351,6 +2574,7 @@ class KVSegmentStore:
                     frame=frame,
                     keep_tail=keep_tail,
                     codec=active_codec,
+                    checkpoint_fingerprint=ckpt_fp,
                 )
                 for path, content in items
             ]
@@ -2360,7 +2584,14 @@ class KVSegmentStore:
         seen_pending: dict[str, int] = {}
         dup_of: list[tuple[int, int]] = []
         seg_ids = [
-            _segment_digest(model_key, frame, path, content, active_codec)
+            _segment_digest(
+                model_key,
+                frame,
+                path,
+                content,
+                active_codec,
+                checkpoint_fingerprint=ckpt_fp,
+            )
             for path, content in items
         ]
         existing_map = self._resolve_segments(
@@ -2506,6 +2737,7 @@ class KVSegmentStore:
                         tail_ids=np.asarray(file_ids[-window:], dtype=np.int32),
                         kv_bytes=kv_bytes,
                         codec=active_codec,
+                        checkpoint_fingerprint=ckpt_fp,
                     )
                     self._save_to_disk(seg)
                     self._insert(seg)
@@ -2596,9 +2828,16 @@ class KVSegmentStore:
                 active_indices = active_sparse_nope_indices(
                     global_indices, SPARSE_NOPE_SKIP_EARLY
                 )
+                active_set = set(active_indices)
                 banks = build_sparse_nope_layer_banks(
                     segments, active_indices, trim_last=trim
                 )
+                for kv_idx in global_indices:
+                    if kv_idx not in active_set:
+                        if cache[kv_idx].keys is not None:
+                            to_eval.append(cache[kv_idx].keys)
+                        if cache[kv_idx].values is not None:
+                            to_eval.append(cache[kv_idx].values)
                 top_k_eff = (
                     self.sparse_top_k
                     if sparse_top_k is None
@@ -2613,6 +2852,8 @@ class KVSegmentStore:
                     )
                     to_eval.extend(
                         (
+                            cache[kv_idx].keys,
+                            cache[kv_idx].values,
                             bank.k_packed,
                             bank.k_norms,
                             bank.v_packed,
@@ -2714,6 +2955,11 @@ class KVSegmentStore:
                 cold_tokens,
             )
 
+        if any(seg.codec == CODEC_SPARSE_NOPE_K3V2 for seg in segments):
+            raise ValueError(
+                "sparse_nope_k3v2 segments do not support separators=True"
+            )
+
         if not multi:
             use_tail = tail is not None
             needed = max(
@@ -2724,13 +2970,17 @@ class KVSegmentStore:
             trim = 0 if use_tail else needed
             reprefill_ids = [] if trim == 0 else last_seg.tail_ids[-trim:].tolist()
             cache = inner.make_cache()
+            sink_to_eval: list[mx.array] = []
             for kv_idx in global_indices:
                 cache[kv_idx].keys = sink_cache[kv_idx].keys[..., :sink_len, :]
                 cache[kv_idx].values = sink_cache[kv_idx].values[..., :sink_len, :]
                 cache[kv_idx].offset = sink_len
+                sink_to_eval.extend((cache[kv_idx].keys, cache[kv_idx].values))
             mounted = sink_len + _append_global_kv(
                 inner, cache, global_indices, last_seg, trim
             )
+            if mounted == sink_len and sink_to_eval:
+                mx.eval(sink_to_eval)
             if use_tail:
                 for idx, entry in enumerate(cache):
                     if idx in global_set:
@@ -2761,6 +3011,14 @@ class KVSegmentStore:
         # Invariant: multi-file mounts with separators=True prefill short BF16 KVLink
         # separators between frozen segments so boundary tokens attend causally.
         cache = clone_inkling_cache(sink_cache)
+        init_eval = [
+            arr
+            for kv_idx in global_indices
+            for arr in (cache[kv_idx].keys, cache[kv_idx].values)
+            if arr is not None
+        ]
+        if init_eval:
+            mx.eval(init_eval)
         reused_tokens = sink_len
         total_tokens = sink_len
         for idx, seg in enumerate(segments):

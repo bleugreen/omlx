@@ -210,6 +210,7 @@ from .cache.kv_segments import (
     KVSegmentStore,
     SegmentMissingError,
     _SENTINEL,
+    compute_checkpoint_fingerprint,
     inject_segment_sentinel,
     is_inkling_model,
     is_segment_model,
@@ -475,6 +476,34 @@ def _require_segment_model(engine: object, detail: str):
     if model is None or not is_segment_model(model):
         raise HTTPException(status_code=400, detail=detail)
     return model
+
+
+def _segment_checkpoint_fingerprint(
+    engine: object, model: object, model_key: str | None = None
+) -> str:
+    explicit = getattr(model, "_omlx_checkpoint_fingerprint", "")
+    if explicit:
+        return str(explicit)
+    candidates: list[str] = []
+    engine_model_name = getattr(engine, "model_name", None) or getattr(
+        engine, "_model_name", None
+    )
+    if isinstance(engine_model_name, str) and engine_model_name:
+        candidates.append(engine_model_name)
+    pool = _server_state.engine_pool
+    if pool is not None and model_key:
+        entry = getattr(pool, "_entries", {}).get(model_key)
+        entry_path = getattr(entry, "model_path", None)
+        if isinstance(entry_path, str) and entry_path:
+            candidates.append(entry_path)
+    fp16_recast = bool(getattr(model, "_omlx_fp16_recast", False))
+    for candidate in candidates:
+        fp = compute_checkpoint_fingerprint(
+            candidate, fp16_activations=fp16_recast
+        )
+        if fp:
+            return fp
+    return ""
 
 
 _require_inkling_model = _require_segment_model
@@ -4929,6 +4958,7 @@ async def create_segment(
             engine, "KV segments require an Inkling 2 or Muse Glimmer model."
         )
         model_key = _serving_model_id(lease, request.model)
+        ckpt_fp = _segment_checkpoint_fingerprint(engine, model, model_key)
         store = get_segment_store()
         loop = asyncio.get_running_loop()
         try:
@@ -4943,6 +4973,7 @@ async def create_segment(
                     frame=request.frame,
                     keep_tail=request.keep_tail,
                     codec=request.codec,
+                    checkpoint_fingerprint=ckpt_fp,
                 ),
             )
         except ValueError as e:

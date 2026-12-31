@@ -44,9 +44,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import posixpath
 import re
 import signal
 import socket
+import struct
 import threading
 import time
 from typing import Any
@@ -63,14 +65,23 @@ DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
 CODEC_AFFINE4_G64 = "affine4_g64"
 CODEC_KIVI2_G64_SINK16 = "kivi2_g64_sink16"
 CODEC_RHT_LM_K3V2 = "rht_lm_k3v2"
+CODEC_SPARSE_NOPE_K3V2 = "sparse_nope_k3v2"
+SPARSE_NOPE_PAGE_SIZE = 64
+SPARSE_NOPE_SKIP_EARLY = 4
 
 _SUPPORTED_CODECS = frozenset(
-    {CODEC_AFFINE4_G64, CODEC_KIVI2_G64_SINK16, CODEC_RHT_LM_K3V2}
+    {
+        CODEC_AFFINE4_G64,
+        CODEC_KIVI2_G64_SINK16,
+        CODEC_RHT_LM_K3V2,
+        CODEC_SPARSE_NOPE_K3V2,
+    }
 )
 _CODEC_VERSIONS = {
     CODEC_AFFINE4_G64: 1,
     CODEC_KIVI2_G64_SINK16: 2,
     CODEC_RHT_LM_K3V2: 3,
+    CODEC_SPARSE_NOPE_K3V2: 6,
 }
 _QUANT_BITS = 4
 _QUANT_GROUP_SIZE = 64
@@ -158,9 +169,49 @@ def _pack_rht_tensor(x: mx.array, bits: int, *, unit_rms: bool) -> tuple[mx.arra
     return (packed,) if norm is None else (packed, norm)
 
 
+def _active_sparse_nope_indices(
+    global_indices: list[int], skip_early: int = SPARSE_NOPE_SKIP_EARLY
+) -> list[int]:
+    if skip_early > 0 and len(global_indices) > skip_early:
+        return list(global_indices[skip_early:])
+    return list(global_indices)
+
+
+def _compute_page_mean_int8(
+    k_raw: mx.array, page_size: int = SPARSE_NOPE_PAGE_SIZE
+) -> tuple[mx.array, mx.array]:
+    """Compute pre-RHT symmetric INT8 page means matching omlx/cache/sparse_nope.py."""
+    b, h_kv, seq_len, dim = (int(s) for s in k_raw.shape)
+    if seq_len <= 0:
+        raise ValueError("_compute_page_mean_int8 requires seq_len > 0")
+    n_pages = (seq_len + page_size - 1) // page_size
+    pad = n_pages * page_size - seq_len
+    kf = k_raw.astype(mx.float32)
+    if pad > 0:
+        kf = mx.concatenate(
+            [kf, mx.zeros((b, h_kv, pad, dim), dtype=mx.float32)], axis=2
+        )
+    pages = kf.reshape(b, h_kv, n_pages, page_size, dim)
+    counts = np.full((n_pages,), page_size, dtype=np.float32)
+    if pad > 0:
+        counts[-1] = float(seq_len - (n_pages - 1) * page_size)
+    k_mean = mx.sum(pages, axis=3) / mx.array(counts)[None, None, :, None]
+    amax = mx.max(mx.abs(k_mean), axis=-1, keepdims=True)
+    scale = mx.maximum(amax * (1.0 / 127.0), 1e-7).astype(mx.float16)
+    q = mx.clip(mx.round(k_mean / scale.astype(mx.float32)), -127.0, 127.0).astype(
+        mx.int8
+    )
+    return q, scale
+
+
 def _pack_kv(
     k: mx.array, v: mx.array, codec: str
 ) -> tuple[tuple[mx.array, ...], tuple[mx.array, ...]]:
+    if codec == CODEC_SPARSE_NOPE_K3V2:
+        k_packed, k_norms = _pack_rht_tensor(k, 3, unit_rms=False)
+        k_mean_q, k_mean_s = _compute_page_mean_int8(k)
+        (v_packed,) = _pack_rht_tensor(v, 2, unit_rms=True)
+        return (k_packed, k_norms, k_mean_q, k_mean_s), (v_packed,)
     if codec == CODEC_RHT_LM_K3V2:
         return (
             _pack_rht_tensor(k, 3, unit_rms=False),
@@ -190,12 +241,165 @@ def _pack_kv(
     raise ValueError(f"Unsupported codec: {codec!r}")
 
 
+_WEIGHT_SAMPLE_BYTES = 65536
+_TOKENIZER_FILES = (
+    "added_tokens.json",
+    "chat_template.jinja",
+    "merges.txt",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "vocab.json",
+)
+
+
+def _canonical_segment_path(path: str) -> str:
+    if not path:
+        return ""
+    norm = posixpath.normpath(path.replace("\\", "/"))
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _extract_quant_spec(cfg: dict[str, Any], *, fp16_activations: bool = False) -> str:
+    keys = (
+        "model_type",
+        "quantization",
+        "quantization_config",
+        "trellis",
+        "torch_dtype",
+        "dtype",
+    )
+    spec: dict[str, Any] = {
+        k: cfg[k] for k in keys if k in cfg and cfg[k] is not None
+    }
+    text_cfg = cfg.get("text_config")
+    if isinstance(text_cfg, dict):
+        text_spec = {
+            k: text_cfg[k] for k in keys if k in text_cfg and text_cfg[k] is not None
+        }
+        if text_spec:
+            spec["text_config"] = text_spec
+    if fp16_activations:
+        spec["fp16_activations"] = True
+    return json.dumps(spec, sort_keys=True, separators=(",", ":"))
+
+
+def compute_checkpoint_fingerprint(
+    model_dir: str | Path | None,
+    *,
+    fp16_activations: bool = False,
+) -> str:
+    """Compute a fast, deterministic checkpoint fingerprint matching omlx/cache/inkling_segments.py."""
+    if not model_dir:
+        return ""
+    root = Path(model_dir).expanduser()
+    if not root.is_dir():
+        return ""
+    try:
+        resolved = root.resolve()
+    except OSError:
+        resolved = root
+
+    cfg_path = resolved / "config.json"
+    cfg_obj: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg_obj = loaded
+        except (OSError, ValueError):
+            cfg_obj = {}
+    quant_spec = _extract_quant_spec(cfg_obj, fp16_activations=fp16_activations)
+
+    weight_files = sorted(
+        p
+        for p in resolved.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.suffix == ".safetensors"
+    )
+    if not weight_files:
+        weight_files = sorted(
+            p
+            for p in resolved.iterdir()
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix in {".npz", ".bin", ".gguf"}
+        )
+    wh = hashlib.sha256()
+    index_path = resolved / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            idx_bytes = index_path.read_bytes()
+            wh.update(b"index:")
+            wh.update(len(idx_bytes).to_bytes(8, "little"))
+            wh.update(idx_bytes)
+        except OSError:
+            pass
+    for wf in weight_files:
+        try:
+            size = wf.stat().st_size
+            name_b = wf.name.encode("utf-8")
+            wh.update(len(name_b).to_bytes(8, "little"))
+            wh.update(name_b)
+            wh.update(size.to_bytes(8, "little"))
+            with wf.open("rb") as f:
+                data_start = 0
+                if wf.suffix == ".safetensors" and size >= 8:
+                    hdr_len = struct.unpack("<Q", f.read(8))[0]
+                    if hdr_len <= min(size - 8, 64 * 1024 * 1024):
+                        wh.update(hdr_len.to_bytes(8, "little"))
+                        wh.update(f.read(hdr_len))
+                        data_start = 8 + hdr_len
+                payload_len = max(0, size - data_start)
+                if payload_len > 0:
+                    sample_offsets = [data_start]
+                    if payload_len > _WEIGHT_SAMPLE_BYTES:
+                        mid = data_start + max(0, (payload_len - _WEIGHT_SAMPLE_BYTES) // 2)
+                        end = data_start + max(0, payload_len - _WEIGHT_SAMPLE_BYTES)
+                        sample_offsets.extend((mid, end))
+                    for off in sample_offsets:
+                        f.seek(off)
+                        chunk = f.read(_WEIGHT_SAMPLE_BYTES)
+                        wh.update(off.to_bytes(8, "little"))
+                        wh.update(len(chunk).to_bytes(8, "little"))
+                        wh.update(chunk)
+        except OSError:
+            continue
+    weights_hash = wh.hexdigest()
+
+    th = hashlib.sha256()
+    for name in _TOKENIZER_FILES:
+        tf = resolved / name
+        if not tf.is_file():
+            continue
+        try:
+            raw = tf.read_bytes()
+            name_b = tf.name.encode("utf-8")
+            th.update(len(name_b).to_bytes(8, "little"))
+            th.update(name_b)
+            th.update(len(raw).to_bytes(8, "little"))
+            th.update(raw)
+        except OSError:
+            continue
+    tokenizer_hash = th.hexdigest()
+
+    fp = hashlib.sha256()
+    for part in ("ckpt-v1", weights_hash, quant_spec, tokenizer_hash):
+        encoded = part.encode("utf-8")
+        fp.update(len(encoded).to_bytes(8, "little"))
+        fp.update(encoded)
+    return fp.hexdigest()
+
+
 def segment_digest(
     model_key: str,
     frame: str,
     path: str,
     content: str,
     codec: str,
+    checkpoint_fingerprint: str = "",
 ) -> str:
     digest = hashlib.sha256()
     codec_parts = (
@@ -203,7 +407,11 @@ def segment_digest(
         if codec == CODEC_AFFINE4_G64
         else (codec,)
     )
-    for part in (model_key, frame, *codec_parts, path, content):
+    canonical_path = _canonical_segment_path(path)
+    parts = [model_key, frame, *codec_parts, canonical_path, content]
+    if checkpoint_fingerprint:
+        parts.insert(1, checkpoint_fingerprint)
+    for part in parts:
         encoded = part.encode("utf-8")
         digest.update(len(encoded).to_bytes(8, "little"))
         digest.update(encoded)
@@ -256,6 +464,7 @@ class CudaSegmentPacker:
         if default_codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported default codec: {default_codec!r}")
         self.model_dir = Path(model_dir)
+        self.checkpoint_fingerprint = compute_checkpoint_fingerprint(self.model_dir)
         self.model_key = model_key or self.model_dir.name
         self.aliases = set(aliases or []) | {self.model_key}
         self.store_dir = Path(store_dir)
@@ -609,7 +818,12 @@ class CudaSegmentPacker:
         k_parts: dict[str, int] = {}
         v_parts: dict[str, int] = {}
         kv_bytes = 0
-        for idx in self.global_indices:
+        target_indices = (
+            _active_sparse_nope_indices(self.global_indices)
+            if codec == CODEC_SPARSE_NOPE_K3V2
+            else self.global_indices
+        )
+        for idx in target_indices:
             c = job[idx]
             k = mx.contiguous(c.keys[rows, :, span, :])
             v = mx.contiguous(c.values[rows, :, span, :])
@@ -642,7 +856,14 @@ class CudaSegmentPacker:
         if active_codec not in _SUPPORTED_CODECS:
             raise ValueError(f"Unsupported codec: {active_codec!r}")
         mkey = self.canonical_model_key(model_key)
-        seg_id = segment_digest(mkey, frame, path, content, active_codec)
+        seg_id = segment_digest(
+            mkey,
+            frame,
+            path,
+            content,
+            active_codec,
+            checkpoint_fingerprint=self.checkpoint_fingerprint,
+        )
 
         weights_path, meta_path = self._disk_paths(seg_id)
         if weights_path.is_file() and meta_path.is_file():
@@ -750,11 +971,13 @@ class CudaSegmentPacker:
             "kv_bytes": kv_bytes,
             "codec": active_codec,
             "codec_version": _CODEC_VERSIONS[active_codec],
-            "kv_indices": list(self.global_indices),
+            "kv_indices": sorted(int(k) for k in k_parts),
             "quant_parts": next(iter(k_parts.values())),
             "k_parts": k_parts,
             "v_parts": v_parts,
         }
+        if self.checkpoint_fingerprint:
+            meta["checkpoint_fingerprint"] = self.checkpoint_fingerprint
         tmp_weights = weights_path.with_name(f".{seg_id}.tmp.safetensors")
         tmp_meta = meta_path.with_suffix(".json.tmp")
         mx.save_safetensors(str(tmp_weights), arrays)
@@ -806,7 +1029,14 @@ class CudaSegmentPacker:
         pending: list[tuple[str, str, list[int], list[int]]] = []
         pending_by_id: dict[str, int] = {}
         for idx, (path, content) in enumerate(items):
-            seg_id = segment_digest(mkey, frame, path, content, active_codec)
+            seg_id = segment_digest(
+                mkey,
+                frame,
+                path,
+                content,
+                active_codec,
+                checkpoint_fingerprint=self.checkpoint_fingerprint,
+            )
             weights_path, meta_path = self._disk_paths(seg_id)
             if weights_path.is_file() and meta_path.is_file():
                 try:
@@ -995,6 +1225,7 @@ class CudaSegmentPacker:
                 "total_packed_tokens": self.total_packed_tokens,
                 "avg_pack_tps": avg_tps,
                 "push_url": self.push_url,
+                "checkpoint_fingerprint": self.checkpoint_fingerprint,
             }
 
 
