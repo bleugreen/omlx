@@ -963,7 +963,7 @@ def _cache_nbytes(cache: list) -> int:
     total = 0
     for entry in cache:
         if isinstance(entry, (SparseNoPEKVCache, BatchSparseNoPEKVCache)):
-            total += entry.nbytes()
+            total += entry.nbytes
         elif _is_rotating_cache(entry):
             if entry.keys is not None:
                 total += entry.keys.nbytes + entry.values.nbytes

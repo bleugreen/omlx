@@ -65,6 +65,7 @@ from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
 from .cache.kv_segments import SegmentMissingError
 from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
+from .cache.sparse_nope import BatchSparseNoPEKVCache, SparseNoPEKVCache
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
     _RESTORE_POOL_FLUSH_BYTES,
@@ -1200,6 +1201,14 @@ def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
         )
         return cache_a
 
+    if isinstance(cache_a, (SparseNoPEKVCache, BatchSparseNoPEKVCache)) or isinstance(
+        cache_b, (SparseNoPEKVCache, BatchSparseNoPEKVCache)
+    ):
+        if not isinstance(cache_a, BatchSparseNoPEKVCache):
+            cache_a = BatchSparseNoPEKVCache.merge([cache_a])
+        cache_a.extend(cache_b)
+        return cache_a
+
     cache_a = _to_batched_cache_layer(cache_a)
     cache_b = _to_batched_cache_layer(cache_b)
     cache_a.extend(cache_b)
@@ -1226,11 +1235,15 @@ def _patched_merge_caches(caches):
     merged = []
     # Indexed: zip/enumerate would keep the last donor tuple alive.
     for i in range(len(caches[0])):
-        if not hasattr(caches[0][i], "merge"):
-            raise ValueError(
-                f"{type(caches[0][i])} does not yet support batching with history"
-            )
-        layer = caches[0][i].merge([c[i] for c in caches])
+        col = [c[i] for c in caches]
+        if any(isinstance(x, (SparseNoPEKVCache, BatchSparseNoPEKVCache)) for x in col):
+            layer = BatchSparseNoPEKVCache.merge(col)
+        else:
+            if not hasattr(caches[0][i], "merge"):
+                raise ValueError(
+                    f"{type(caches[0][i])} does not yet support batching with history"
+                )
+            layer = caches[0][i].merge(col)
         for c in caches:
             if isinstance(c, list):
                 c[i] = None
@@ -11317,7 +11330,10 @@ class Scheduler:
             - List of dicts with {state, meta_state, class_name, cache_type}
             - ModelCacheConfig with per-layer type information (or None)
         """
-        if not raw_cache:
+        if not raw_cache or any(
+            isinstance(c, (SparseNoPEKVCache, BatchSparseNoPEKVCache))
+            for c in raw_cache
+        ):
             return [], None
 
         # Build ModelCacheConfig for type information.

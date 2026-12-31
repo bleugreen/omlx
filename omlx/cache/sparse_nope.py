@@ -912,19 +912,18 @@ class SparseNoPEKVCache:
         )
 
     @classmethod
-    def merge(cls, caches: list[SparseNoPEKVCache]) -> SparseNoPEKVCache | BatchSparseNoPEKVCache:
-        if len(caches) == 1:
-            return caches[0]
-        return BatchSparseNoPEKVCache(list(caches))
-
-    def extend(self, other: SparseNoPEKVCache | BatchSparseNoPEKVCache) -> BatchSparseNoPEKVCache:
-        lanes = [self]
-        if isinstance(other, BatchSparseNoPEKVCache):
-            lanes.extend(other.lanes)
-        else:
-            lanes.append(other)
+    def merge(cls, caches: list[Any]) -> SparseNoPEKVCache | BatchSparseNoPEKVCache:
+        lanes: list[Any] = []
+        for c in caches:
+            lanes.extend(_as_singleton_lanes(c))
+        if len(lanes) == 1 and isinstance(lanes[0], SparseNoPEKVCache):
+            return lanes[0]
         return BatchSparseNoPEKVCache(lanes)
 
+    def extend(self, other: Any) -> BatchSparseNoPEKVCache:
+        return BatchSparseNoPEKVCache([self, *_as_singleton_lanes(other)])
+
+    @property
     def nbytes(self) -> int:
         local = 0 if self.keys is None else (
             self.keys[..., : self.offset, :].nbytes + self.values[..., : self.offset, :].nbytes
@@ -975,29 +974,74 @@ class SparseNoPEKVCache:
         )
 
 
-class BatchSparseNoPEKVCache:
-    """Batched wrapper over per-lane ``SparseNoPEKVCache`` instances for Scheduler/DFlash."""
+def _as_singleton_lanes(cache_obj: Any) -> list[Any]:
+    """Flatten a singleton or batched KV cache layer into per-lane singleton caches."""
+    if isinstance(cache_obj, BatchSparseNoPEKVCache):
+        return list(cache_obj.lanes)
+    if isinstance(cache_obj, SparseNoPEKVCache):
+        return [cache_obj]
+    offset = getattr(cache_obj, "offset", None)
+    if isinstance(offset, mx.array) and hasattr(cache_obj, "extract"):
+        return [cache_obj.extract(i) for i in range(int(offset.shape[0]))]
+    return [cache_obj]
 
-    def __init__(self, lanes: list[SparseNoPEKVCache]):
-        self.lanes = list(lanes)
+
+def _lane_nbytes(lane: Any) -> int:
+    if isinstance(lane, SparseNoPEKVCache):
+        return lane.nbytes
+    nb = getattr(lane, "nbytes", None)
+    if isinstance(nb, int):
+        return nb
+    if callable(nb):
+        return int(nb())
+    keys = getattr(lane, "keys", None)
+    values = getattr(lane, "values", None)
+    if keys is None or values is None:
+        return 0
+    off = getattr(lane, "offset", None)
+    if isinstance(off, int):
+        return int(keys[..., :off, :].nbytes + values[..., :off, :].nbytes)
+    return int(keys.nbytes + values.nbytes)
+
+
+def _collect_lane_arrays(lane: Any, out: list[mx.array]) -> None:
+    st = getattr(lane, "state", None)
+    if st is None:
+        return
+    if isinstance(st, mx.array):
+        out.append(st)
+        return
+    if isinstance(st, (list, tuple)):
+        for item in st:
+            if isinstance(item, mx.array):
+                out.append(item)
+
+
+class BatchSparseNoPEKVCache:
+    """Batched wrapper over per-lane ``SparseNoPEKVCache`` (and plain ``KVCache``) lanes."""
+
+    def __init__(self, lanes: list[Any]):
+        self.lanes: list[Any] = []
+        for lane in lanes:
+            self.lanes.extend(_as_singleton_lanes(lane))
+
+    @classmethod
+    def merge(cls, caches: list[Any]) -> BatchSparseNoPEKVCache:
+        return cls(list(caches))
 
     @property
     def offset(self) -> mx.array:
-        return mx.array([lane.offset for lane in self.lanes], dtype=mx.int32)
+        return mx.array([int(lane.offset) for lane in self.lanes], dtype=mx.int32)
 
     @property
     def left_padding(self) -> mx.array:
         return mx.zeros((len(self.lanes),), dtype=mx.int32)
 
     @property
-    def state(self) -> list[Any]:
-        out: list[Any] = []
+    def state(self) -> list[mx.array]:
+        out: list[mx.array] = []
         for lane in self.lanes:
-            k, v = lane.state
-            if k is not None:
-                out.append(k)
-            if v is not None:
-                out.append(v)
+            _collect_lane_arrays(lane, out)
         return out
 
     def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
@@ -1014,9 +1058,17 @@ class BatchSparseNoPEKVCache:
         scale: float,
     ) -> mx.array:
         outs = []
+        mask_plain = "causal" if int(queries.shape[2]) > 1 else None
         for i, lane in enumerate(self.lanes):
             lk, lv = lane.state
-            outs.append(lane.attend_sparse(queries[i : i + 1], lk, lv, scale=scale))
+            if isinstance(lane, SparseNoPEKVCache):
+                outs.append(lane.attend_sparse(queries[i : i + 1], lk, lv, scale=scale))
+            else:
+                outs.append(
+                    mx.fast.scaled_dot_product_attention(
+                        queries[i : i + 1], lk, lv, scale=scale, mask=mask_plain
+                    )
+                )
         return mx.concatenate(outs, axis=0)
 
     def trim(self, n: int) -> int:
@@ -1033,28 +1085,29 @@ class BatchSparseNoPEKVCache:
         return max(drops)
 
     def is_trimmable(self) -> bool:
-        return True
+        return all(
+            (not hasattr(lane, "is_trimmable")) or lane.is_trimmable()
+            for lane in self.lanes
+        )
 
     def filter(self, keep: mx.array | list[int]) -> None:
         idxs = keep.tolist() if hasattr(keep, "tolist") else list(keep)
         self.lanes = [self.lanes[int(i)] for i in idxs]
 
-    def extract(self, idx: int) -> SparseNoPEKVCache:
+    def extract(self, idx: int) -> Any:
         return self.lanes[int(idx)]
 
-    def to_singleton(self) -> SparseNoPEKVCache:
+    def to_singleton(self) -> Any:
         if len(self.lanes) != 1:
             raise ValueError(f"Expected 1 lane for to_singleton, got {len(self.lanes)}")
         return self.lanes[0]
 
-    def extend(self, other: SparseNoPEKVCache | BatchSparseNoPEKVCache) -> None:
-        if isinstance(other, BatchSparseNoPEKVCache):
-            self.lanes.extend(other.lanes)
-        else:
-            self.lanes.append(other)
+    def extend(self, other: Any) -> None:
+        self.lanes.extend(_as_singleton_lanes(other))
 
+    @property
     def nbytes(self) -> int:
-        return sum(lane.nbytes() for lane in self.lanes)
+        return sum(_lane_nbytes(lane) for lane in self.lanes)
 
 
 def build_sparse_nope_layer_banks(

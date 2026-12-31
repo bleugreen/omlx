@@ -556,3 +556,96 @@ def test_cuda_segment_server_sparse_nope_codec_parity():
     assert bool(mx.all(qk_cuda[2] == kmq_ref))
     assert bool(mx.all(qk_cuda[3] == kms_ref))
     assert bool(mx.all(qv_cuda[0] == vp_ref))
+
+
+def test_scheduler_concurrent_sparse_plus_sparse_and_mixed_rht_batches(tmp_path):
+    """Regression test for concurrent sparse+sparse, sparse+rht_lm, and rht_lm+sparse batches."""
+    from omlx.scheduler import _patched_extend_cache, _patched_merge_caches
+
+    mx.random.seed(77)
+    model = _FakeGlimmerModel(num_layers=52, dtype=mx.float16)
+    mx.eval(model.parameters())
+    tok = _FakeTokenizer()
+    store = KVSegmentStore(
+        max_bytes=256 * 1024**2,
+        disk_dir=tmp_path / "segs",
+        codec=CODEC_SPARSE_NOPE_K3V2,
+        sparse_top_k=3,
+    )
+
+    seg_sp1, _ = store.build_segment(
+        model, tok, "glimmer", "src/a.rs", "fn alpha() -> i32 { 1 }\n" * 6, codec=CODEC_SPARSE_NOPE_K3V2
+    )
+    seg_sp2, _ = store.build_segment(
+        model, tok, "glimmer", "src/b.rs", "fn beta() -> i32 { 2 }\n" * 6, codec=CODEC_SPARSE_NOPE_K3V2
+    )
+    seg_rht, _ = store.build_segment(
+        model, tok, "glimmer", "src/c.rs", "fn gamma() -> i32 { 3 }\n" * 6, codec=CODEC_RHT_LM_K3V2
+    )
+
+    # 1. Concurrent sparse + sparse via real scheduler _patched_extend_cache (exercises layer.nbytes property!)
+    c_sp1, *_ = store.assemble_cache(model, tok, "glimmer", [seg_sp1.segment_id], sparse_top_k=2)
+    c_sp2, *_ = store.assemble_cache(model, tok, "glimmer", [seg_sp2.segment_id], sparse_top_k=2)
+    assert isinstance(c_sp1[19].nbytes, int) and c_sp1[19].nbytes > 0
+
+    c_sp1_ref = [c.clone() if hasattr(c, "clone") else c for c in c_sp1]
+    # Fresh references for solo logit parity
+    solo_sp1, *_ = store.assemble_cache(model, tok, "glimmer", [seg_sp1.segment_id], sparse_top_k=2)
+    solo_sp2, *_ = store.assemble_cache(model, tok, "glimmer", [seg_sp2.segment_id], sparse_top_k=2)
+
+    ext_ss = _patched_extend_cache(c_sp1, c_sp2)
+    assert isinstance(ext_ss[19], BatchSparseNoPEKVCache)
+    assert isinstance(ext_ss[19].nbytes, int) and ext_ss[19].nbytes > 0
+
+    step_toks = mx.array([[5, 6, 7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18, 19, 20]], dtype=mx.int32)
+    out_ss = model(step_toks, cache=ext_ss)
+    out_s1 = model(step_toks[0:1], cache=solo_sp1)
+    out_s2 = model(step_toks[1:2], cache=solo_sp2)
+    mx.eval(out_ss, out_s1, out_s2)
+    assert float(mx.max(mx.abs(out_ss[0:1].astype(mx.float32) - out_s1.astype(mx.float32))).item()) < 1e-2
+    assert float(mx.max(mx.abs(out_ss[1:2].astype(mx.float32) - out_s2.astype(mx.float32))).item()) < 1e-2
+
+    # Ragged DFlash rollback on active BatchSparseNoPEKVCache
+    assert ext_ss[19].trim_rows([5, 2]) == 5
+
+    # 2. Concurrent sparse + rht_lm (both extend orders + merge!)
+    for order in ("sparse_first", "rht_first", "merge_rht_first"):
+        ca, *_ = store.assemble_cache(model, tok, "glimmer", [seg_sp1.segment_id], sparse_top_k=2)
+        cb, *_ = store.assemble_cache(model, tok, "glimmer", [seg_rht.segment_id])
+        solo_a, *_ = store.assemble_cache(model, tok, "glimmer", [seg_sp1.segment_id], sparse_top_k=2)
+        solo_b, *_ = store.assemble_cache(model, tok, "glimmer", [seg_rht.segment_id])
+
+        if order == "sparse_first":
+            batched = _patched_extend_cache(ca, cb)
+            t_in = mx.array([[5, 6, 7], [8, 9, 10]], dtype=mx.int32)
+            out_b = model(t_in, cache=batched)
+            out_0 = model(t_in[0:1], cache=solo_a)
+            out_1 = model(t_in[1:2], cache=solo_b)
+            assert isinstance(batched[19].extract(0), SparseNoPEKVCache)
+            assert isinstance(batched[19].extract(1), KVCache)
+        elif order == "rht_first":
+            batched = _patched_extend_cache(cb, ca)
+            t_in = mx.array([[8, 9, 10], [5, 6, 7]], dtype=mx.int32)
+            out_b = model(t_in, cache=batched)
+            out_0 = model(t_in[0:1], cache=solo_b)
+            out_1 = model(t_in[1:2], cache=solo_a)
+            assert isinstance(batched[19].extract(0), KVCache)
+            assert isinstance(batched[19].extract(1), SparseNoPEKVCache)
+        else:
+            batched = _patched_merge_caches([cb, ca])
+            t_in = mx.array([[8, 9, 10], [5, 6, 7]], dtype=mx.int32)
+            out_b = model(t_in, cache=batched)
+            out_0 = model(t_in[0:1], cache=solo_b)
+            out_1 = model(t_in[1:2], cache=solo_a)
+            assert isinstance(batched[19].extract(0), KVCache)
+            assert isinstance(batched[19].extract(1), SparseNoPEKVCache)
+
+        assert isinstance(batched[19], BatchSparseNoPEKVCache)
+        assert isinstance(batched[19].nbytes, int)
+        mx.eval(out_b, out_0, out_1)
+        assert float(mx.max(mx.abs(out_b[0:1].astype(mx.float32) - out_0.astype(mx.float32))).item()) < 1e-2
+        assert float(mx.max(mx.abs(out_b[1:2].astype(mx.float32) - out_1.astype(mx.float32))).item()) < 1e-2
+        assert batched[19].trim_rows([2, 1]) == 2
+        batched[19].filter([1])
+        solo_extracted = batched[19].to_singleton()
+        assert solo_extracted is not None
