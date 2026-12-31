@@ -10,6 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx_lm.generate import BatchGenerator, PromptProcessingBatch
 from mlx_vlm.models.cache import KVCache, RotatingKVCache
 
 from omlx.cache import inkling_rht_codec as rc
@@ -649,3 +650,143 @@ def test_scheduler_concurrent_sparse_plus_sparse_and_mixed_rht_batches(tmp_path)
         batched[19].filter([1])
         solo_extracted = batched[19].to_singleton()
         assert solo_extracted is not None
+
+
+_SHORT_PROMPT = [5, 9, 3, 7, 11, 2, 8, 4, 6, 10, 12, 13]
+_LONG_PROMPT = [(i * 7) % 60 + 1 for i in range(45)]
+
+
+@pytest.fixture(scope="module")
+def many_page_mounts():
+    """Mount factory whose banks hold far more pages than ``top_k`` can select."""
+    mx.random.seed(77)
+    model = _FakeGlimmerModel(num_layers=52, dtype=mx.float16)
+    mx.eval(model.parameters())
+    tok = _FakeTokenizer()
+    store = KVSegmentStore(max_bytes=256 * 1024**2, codec=CODEC_SPARSE_NOPE_K3V2)
+    segment_ids = {}
+    for name, codec in (
+        ("sparse_a", CODEC_SPARSE_NOPE_K3V2),
+        ("sparse_b", CODEC_SPARSE_NOPE_K3V2),
+        ("rht", CODEC_RHT_LM_K3V2),
+    ):
+        text = f"def {name}(): return 1\n" * 60
+        seg, _ = store.build_segment(model, tok, "glimmer", f"{name}.py", text, codec=codec)
+        segment_ids[name] = seg.segment_id
+
+    def mount(name):
+        return store.assemble_cache(
+            model, tok, "glimmer", [segment_ids[name]], sparse_top_k=2
+        )[0]
+
+    assert mount("sparse_a")[19].bank.total_pages > 16
+    return model, mount
+
+
+def _prompt_batch(model, caches, step):
+    n = len(caches)
+    return PromptProcessingBatch(
+        model=model,
+        uids=list(range(n)),
+        caches=caches,
+        prefill_step_size=step,
+        samplers=[None] * n,
+        logits_processors=[None] * n,
+    )
+
+
+def _global_kv(cache):
+    return [cache[i].state for i in range(3, 52, 4)]
+
+
+def _assert_kv_close(actual, expected):
+    for got, want in zip(_global_kv(actual), _global_kv(expected), strict=True):
+        for g, w in zip(got, want, strict=True):
+            assert g.shape == w.shape
+            assert mx.allclose(g, w, rtol=0, atol=1e-3).item()
+
+
+@pytest.mark.parametrize("step", [8, 16, 32, 64])
+@pytest.mark.parametrize(
+    "names", [("sparse_a", "sparse_b"), ("sparse_a", "rht"), ("rht", "sparse_a")]
+)
+def test_mismatched_length_prefill_matches_solo(many_page_mounts, names, step):
+    model, mount = many_page_mounts
+    prompts = [_SHORT_PROMPT, _LONG_PROMPT]
+    batch = _prompt_batch(model, [mount(n) for n in names], step)
+    batch.prompt([list(p) for p in prompts])
+    rows = [batch.extract_cache(0), batch.extract_cache(1)]
+    batch.filter([1])
+    assert batch.prompt_cache[19].offset.tolist() == [rows[1][19].offset]
+
+    next_token = mx.array([[17]], dtype=mx.int32)
+    for name, prompt, row in zip(names, prompts, rows, strict=True):
+        solo = _prompt_batch(model, [mount(name)], step)
+        solo.prompt([list(prompt)])
+        solo_cache = solo.extract_cache(0)
+        assert type(row[19]) is type(solo_cache[19])
+        _assert_kv_close(row, solo_cache)
+        logits = model(next_token, cache=row)
+        solo_logits = model(next_token, cache=solo_cache)
+        assert mx.allclose(logits, solo_logits, rtol=0, atol=1e-2).item()
+
+
+def test_filter_during_mismatched_prefill_keeps_lane_lengths(many_page_mounts):
+    _, mount = many_page_mounts
+    batched = BatchSparseNoPEKVCache.merge(
+        [mount("sparse_a")[19], mount("sparse_b")[19]]
+    )
+    start = batched.offset.tolist()[1]
+    batched.prepare(lengths=[6, 2], right_padding=[0, 4])
+    batched.filter([1])
+    x = mx.zeros((1, 2, 6, 128), dtype=mx.float16)
+    batched.update_and_fetch(x, x)
+    assert batched.offset.tolist() == [start + 2]
+
+
+@pytest.mark.parametrize(
+    "names", [("sparse_a", "sparse_b"), ("sparse_a", "rht"), ("rht", "sparse_a")]
+)
+def test_batch_generator_mismatched_lengths_match_solo(many_page_mounts, names):
+    model, mount = many_page_mounts
+
+    def generate(prompts, caches):
+        generator = BatchGenerator(model=model, stop_tokens=[], prefill_step_size=32)
+        uids = generator.insert(
+            prompts=[list(p) for p in prompts],
+            max_tokens=[4] * len(prompts),
+            caches=caches,
+        )
+        tokens = {uid: [] for uid in uids}
+        while responses := generator.next_generated():
+            for r in responses:
+                tokens[r.uid].append(r.token)
+        generator.close()
+        return [tokens[uid] for uid in uids]
+
+    prompts = [_SHORT_PROMPT, _LONG_PROMPT]
+    together = generate(prompts, [mount(n) for n in names])
+    alone = [generate([p], [mount(n)])[0] for p, n in zip(prompts, names, strict=True)]
+    assert [len(t) for t in together] == [4, 4]
+    assert together == alone
+
+
+def test_prompt_batch_split_shares_banks_and_isolates_local_kv(many_page_mounts):
+    model, mount = many_page_mounts
+    batch = _prompt_batch(model, [mount("sparse_a"), mount("sparse_b")], 32)
+    batch.prompt([_SHORT_PROMPT[:], _LONG_PROMPT[:]])
+    original = batch.extract_cache(0)
+    keys, values = (mx.array(a) for a in original[19].state)
+    offset = original[19].offset
+    mx.eval(keys, values)
+
+    sub = batch.split([0])
+    split_lane = sub.extract_cache(0)[19]
+    assert split_lane.bank is original[19].bank
+    assert split_lane.bank.k_packed is original[19].bank.k_packed
+
+    sub.prompt([[21, 22, 23]])
+    assert split_lane.offset == offset + 3
+    assert original[19].offset == offset
+    assert mx.array_equal(original[19].state[0], keys).item()
+    assert mx.array_equal(original[19].state[1], values).item()
