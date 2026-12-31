@@ -818,6 +818,9 @@ class SparseNoPELayerBank:
     total_tokens: int
     total_pages: int
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> SparseNoPELayerBank:
+        return self
+
 
 class SparseNoPEKVCache:
     """Per-layer KV cache combining a read-only sparse NoPE bank with local sink+tail KV.
@@ -1022,6 +1025,7 @@ class BatchSparseNoPEKVCache:
 
     def __init__(self, lanes: list[Any]):
         self.lanes: list[Any] = []
+        self._pending_lengths: list[int] | None = None
         for lane in lanes:
             self.lanes.extend(_as_singleton_lanes(lane))
 
@@ -1044,9 +1048,29 @@ class BatchSparseNoPEKVCache:
             _collect_lane_arrays(lane, out)
         return out
 
+    def prepare(self, *, lengths: Sequence[int], right_padding: Sequence[int]) -> None:
+        """Start a right-padded prefill of ``lengths[i]`` real tokens in lane ``i``.
+
+        Lanes skip padding instead of trimming it in ``finalize``: page selection
+        reduces over every query in a chunk, so padding would change real outputs.
+        """
+        self._pending_lengths = [int(n) for n in lengths]
+
+    def finalize(self) -> None:
+        """End the right-padded prefill started by ``prepare``."""
+        self._pending_lengths = None
+
+    def _real_widths(self, width: int) -> list[int]:
+        if self._pending_lengths is None:
+            return [width] * len(self.lanes)
+        return [min(n, width) for n in self._pending_lengths]
+
     def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
-        for i, lane in enumerate(self.lanes):
-            lane.update_and_fetch(keys[i : i + 1], values[i : i + 1])
+        for i, n in enumerate(self._real_widths(int(keys.shape[2]))):
+            if n > 0:
+                self.lanes[i].update_and_fetch(
+                    keys[i : i + 1, :, :n], values[i : i + 1, :, :n]
+                )
         return keys, values
 
     def attend_sparse(
@@ -1058,17 +1082,25 @@ class BatchSparseNoPEKVCache:
         scale: float,
     ) -> mx.array:
         outs = []
-        mask_plain = "causal" if int(queries.shape[2]) > 1 else None
-        for i, lane in enumerate(self.lanes):
+        width = int(queries.shape[2])
+        for i, n in enumerate(self._real_widths(width)):
+            if n == 0:
+                outs.append(mx.zeros_like(queries[i : i + 1]))
+                continue
+            lane = self.lanes[i]
             lk, lv = lane.state
+            lane_queries = queries[i : i + 1, :, :n]
             if isinstance(lane, SparseNoPEKVCache):
-                outs.append(lane.attend_sparse(queries[i : i + 1], lk, lv, scale=scale))
+                out = lane.attend_sparse(lane_queries, lk, lv, scale=scale)
             else:
-                outs.append(
-                    mx.fast.scaled_dot_product_attention(
-                        queries[i : i + 1], lk, lv, scale=scale, mask=mask_plain
-                    )
+                out = mx.fast.scaled_dot_product_attention(
+                    lane_queries, lk, lv, scale=scale, mask="causal" if n > 1 else None
                 )
+            if n < width:
+                out = mx.pad(out, [(0, 0), (0, 0), (0, width - n), (0, 0)])
+            outs.append(out)
+        if self._pending_lengths is not None:
+            self._pending_lengths = [max(0, n - width) for n in self._pending_lengths]
         return mx.concatenate(outs, axis=0)
 
     def trim(self, n: int) -> int:
@@ -1093,6 +1125,8 @@ class BatchSparseNoPEKVCache:
     def filter(self, keep: mx.array | list[int]) -> None:
         idxs = keep.tolist() if hasattr(keep, "tolist") else list(keep)
         self.lanes = [self.lanes[int(i)] for i in idxs]
+        if self._pending_lengths is not None:
+            self._pending_lengths = [self._pending_lengths[int(i)] for i in idxs]
 
     def extract(self, idx: int) -> Any:
         return self.lanes[int(idx)]
